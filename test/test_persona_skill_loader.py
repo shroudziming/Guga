@@ -51,7 +51,10 @@ class PersonaSkillLoaderTest(unittest.TestCase):
         self.assertNotIn("name: penguin-administrator-companion", persona.system_prompt)
         self.assertIn("## Reflection 写作协议", persona.system_prompt)
         self.assertEqual(persona.agent_id, "default")
-        self.assertEqual(len(persona.expression_tags), 20)
+        self.assertEqual(len(persona.expression_tags), 19)
+        self.assertIn("playful", persona.expression_tags)
+        self.assertNotIn("winking", persona.expression_tags)
+        self.assertNotIn("sided_pleasant", persona.expression_tags)
         self.assertIn("happy", persona.expression_tags)
 
     def test_skill_path_cannot_escape_personas_directory(self) -> None:

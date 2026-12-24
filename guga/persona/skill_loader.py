@@ -22,11 +22,10 @@ _EXPRESSION_TAGS = {
     "sided_worried",
     "eyes_closed",
     "sided_eyes_closed",
-    "sided_pleasant",
     "disappointed",
     "indifferent",
     "pissed",
-    "winking",
+    "playful",
 }
 
 
