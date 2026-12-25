@@ -17,24 +17,44 @@ def _load_script_module():
 
 
 class LiveMemoryApiValidationUnitTest(unittest.TestCase):
-    def test_time_validator_accepts_same_day_and_unknown_end_contracts(self) -> None:
+    def test_operation_validator_accepts_interval_without_persisted_flag(self) -> None:
         module = _load_script_module()
-        module.validate_time_event(
+        module.validate_time_interval(
             {
-                "start_at": "2026-07-14T15:00:00+08:00",
-                "end_at": "2026-07-14T15:00:00+08:00",
+                "start_at": "2026-08-20T00:00:00+08:00",
+                "end_at": "2026-08-21T00:00:00+08:00",
+            }
+        )
+
+    def test_persisted_validator_requires_false_end_unknown(self) -> None:
+        module = _load_script_module()
+        module.validate_persisted_time_event(
+            {
+                "start_at": "2026-08-20T00:00:00+08:00",
+                "end_at": "2026-08-21T00:00:00+08:00",
                 "end_unknown": False,
-            },
-            expect_unknown_end=False,
+            }
         )
-        module.validate_time_event(
-            {
-                "start_at": "2026-07-13T00:00:00+08:00",
-                "end_at": None,
-                "end_unknown": True,
-            },
-            expect_unknown_end=True,
-        )
+        for end_unknown in (None, True):
+            with self.subTest(end_unknown=end_unknown), self.assertRaises(AssertionError):
+                module.validate_persisted_time_event(
+                    {
+                        "start_at": "2026-08-20T00:00:00+08:00",
+                        "end_at": "2026-08-21T00:00:00+08:00",
+                        "end_unknown": end_unknown,
+                    }
+                )
+
+    def test_interval_validator_rejects_equal_or_missing_end(self) -> None:
+        module = _load_script_module()
+        for end_at in ("2026-08-20T00:00:00+08:00", None):
+            with self.subTest(end_at=end_at), self.assertRaises(AssertionError):
+                module.validate_time_interval(
+                    {
+                        "start_at": "2026-08-20T00:00:00+08:00",
+                        "end_at": end_at,
+                    }
+                )
 
 
 if __name__ == "__main__":

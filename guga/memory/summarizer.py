@@ -4,11 +4,13 @@ import json
 import hashlib
 import os
 import re
+from datetime import datetime
 from time import sleep
 from time import perf_counter
 from collections.abc import Sequence
 from typing import Any
 
+from guga.memory_sources import ALLOWED_MEMORY_SOURCE_TYPES, normalize_memory_sources
 from guga.types import GenerationConfig
 
 
@@ -221,23 +223,30 @@ class MemoryBankSummarizer:
             "{"
             "\"semantic_event_operations\": [{\"operation\": \"create|update|replace|cancel|ignore\", "
             "\"event_kind\": string, \"subject\": \"user\", \"entity\": string, "
-            "\"description\": string, \"time_expression\": string, \"start_at\": string|null, "
-            "\"end_at\": string|null, \"end_unknown\": boolean, "
+            "\"description\": string, \"time_expression\": string, "
+            "\"start_at\": \"timezone-aware ISO 8601 inclusive start\", "
+            "\"end_at\": \"timezone-aware ISO 8601 exclusive end\", "
+            "\"time_granularity\": \"minute|hour|day|week|month|year|range\", "
             "\"source_message_ids\": [string], \"confidence\": number, "
             "\"guga_reflection\": {\"appraisal\": string, \"felt_response\": string}}], "
             "\"event_summaries\": [{\"summary\": string, \"source_message_ids\": [string], \"confidence\": number}]"
             "}\n"
             "Rules:\n"
             "- semantic_event_operations describe objective events or objective state changes only.\n"
+            "- User messages are the primary factual evidence. Assistant messages explain dialogue flow and cannot alone create a user fact.\n"
+            "- new_turns[*].temporal_context contains absolute intervals resolved during the Agent Loop. Reuse them when they match the user's meaning.\n"
+            "- Resolve conflicts using: later explicit user correction > explicit absolute user time > temporal_context > existing memory time > model inference.\n"
+            "- A later user correction may replace an earlier temporal_context interval from the same batch.\n"
+            "- Never copy a retrieved tool result into a new user fact unless the user's messages support it.\n"
             "- subject is always the literal string user for the human user's events; never use Guga as subject.\n"
             "- Do not create events for generic questions, advice requests, recommendations, definitions, explanations, preferences, or assistant-only content.\n"
             "- Resolve time against the source turn's created_at and output absolute ISO-8601 timestamps in +08:00.\n"
-            "- If a relative expression has a uniquely determined calendar date from created_at, fill start_at; do not leave it null.\n"
             "- new_turns[*].created_at is the calendar reference. Example: created_at=2026-07-09T09:30:00+08:00 and time_expression=下周开始 requires start_at=2026-07-13T00:00:00+08:00.\n"
-            "- Copy the user's original time_expression. Never output time_source or time_granularity.\n"
-            "- If the event is completed within one day and no end time is stated, set end_at equal to start_at and end_unknown=false.\n"
-            "- If the event normally spans multiple days but its end is not known, set end_at=null and end_unknown=true.\n"
-            "- If the start time cannot be determined, set start_at=null, end_at=null, and end_unknown=true.\n"
+            "- Copy the user's original time_expression. Never output time_source or end_unknown.\n"
+            "- Every create and replace operation must contain a complete non-empty interval with start_at < end_at.\n"
+            "- end_at is exclusive. A calendar day is [00:00:00 on that day, 00:00:00 on the next day).\n"
+            "- For a stated hour or minute without a duration, use the smallest expressed granularity as the exclusive bucket end.\n"
+            "- If the user gives an unknown open-ended state, do not invent an event end; route stable open-ended truth to high-level archival memory only when supported by committed facts.\n"
             "- For create, omit target_event_id. The application assigns the new event id.\n"
             "- For update/replace/cancel, target_event_id must be one of the supplied conflict candidates.\n"
             "- At most 1 event_summary. Keep it compact and factual; summarize the batch in no more than 80 words.\n"
@@ -261,14 +270,21 @@ class MemoryBankSummarizer:
             "{"
             "\"decision\": \"update_high_level_memory|no_high_level_update\", "
             "\"archival_operations\": [{\"topic\": string, \"summary\": string, \"importance\": number, "
-            "\"confidence\": number, \"source_event_ids\": [string]}], "
+            "\"confidence\": number, \"sources\": [{\"type\": \"semantic_event|event_summary|message\", \"id\": string}], "
+            "\"valid_at\": \"timezone-aware ISO 8601\", "
+            "\"invalid_at\": \"timezone-aware ISO 8601 or null\"}], "
             "\"user_model_operations\": [{\"operation\": \"upsert|deactivate\", \"statement\": string, "
-            "\"kind\": string, \"confidence\": number, \"stability\": string, \"source_event_ids\": [string]}], "
+            "\"kind\": string, \"confidence\": number, \"stability\": string, \"sources\": [{\"type\": \"semantic_event|event_summary|message\", \"id\": string}]}], "
             "\"reason\": string"
             "}\n"
             "Rules:\n"
             "- Use only semantic_events and derived event_summaries in the packet.\n"
             "- Never infer directly from raw sessions or transcript text.\n"
+            "- sources is optional. Use an empty array when reliable provenance is unavailable; never invent or force an unrelated id.\n"
+            "- valid_at/invalid_at describe when the archival fact is true; they are not record creation timestamps.\n"
+            "- Derive validity only from committed semantic_events and event_summaries in this packet.\n"
+            "- invalid_at may be null only for an intentionally open-ended fact.\n"
+            "- Never output created_at or updated_at.\n"
             "- Return no_high_level_update when there is no stable long-term value.\n\n"
             "Input packet:\n"
             f"{json.dumps(packet, ensure_ascii=False)}"
@@ -448,6 +464,41 @@ class MemoryBankSummarizer:
                 target = str(operation.get("target_event_id", ""))
                 if not target or target not in candidate_ids:
                     raise SummaryGenerationError(f"semantic_event_operations[{index}].target_event_id is not an allowed candidate")
+            temporal_fields = ("start_at", "end_at", "time_granularity")
+            requires_interval = action in {"create", "replace"} or (
+                action == "update"
+                and any(field in operation for field in ("time_expression", *temporal_fields))
+            )
+            if requires_interval:
+                for field in temporal_fields:
+                    if not str(operation.get(field, "")).strip():
+                        raise SummaryGenerationError(
+                            f"semantic_event_operations[{index}].{field} is required"
+                        )
+                start_raw = str(operation["start_at"]).strip()
+                end_raw = str(operation["end_at"]).strip()
+                try:
+                    start_at = datetime.fromisoformat(start_raw)
+                    end_at = datetime.fromisoformat(end_raw)
+                except ValueError as exc:
+                    raise SummaryGenerationError(
+                        f"semantic_event_operations[{index}] interval must use ISO 8601"
+                    ) from exc
+                if start_at.tzinfo is None or end_at.tzinfo is None:
+                    raise SummaryGenerationError(
+                        f"semantic_event_operations[{index}] interval must include timezone"
+                    )
+                if start_at >= end_at:
+                    raise SummaryGenerationError(
+                        f"semantic_event_operations[{index}].start_at must be earlier than end_at"
+                    )
+                if operation["time_granularity"] not in {
+                    "minute", "hour", "day", "week", "month", "year", "range"
+                }:
+                    raise SummaryGenerationError(
+                        f"semantic_event_operations[{index}].time_granularity is invalid"
+                    )
+            operation.pop("end_unknown", None)
             operation_sources = operation.get("source_message_ids", []) or []
             if not isinstance(operation_sources, list):
                 raise SummaryGenerationError(f"semantic_event_operations[{index}].source_message_ids must be an array")
@@ -500,15 +551,74 @@ class MemoryBankSummarizer:
             for event in (packet.get("semantic_events", []) or [])
             if isinstance(event, dict) and str(event.get("id", ""))
         }
+        valid_summary_ids = {
+            str(summary.get("id", ""))
+            for summary in (packet.get("event_summaries", []) or [])
+            if isinstance(summary, dict) and str(summary.get("id", ""))
+        }
+        valid_message_ids = {
+            str(message_id)
+            for item in [
+                *(packet.get("semantic_events", []) or []),
+                *(packet.get("event_summaries", []) or []),
+            ]
+            if isinstance(item, dict)
+            for message_id in (item.get("source_message_ids", []) or [])
+            if str(message_id)
+        }
+        valid_ids = {
+            "semantic_event": valid_event_ids,
+            "event_summary": valid_summary_ids,
+            "message": valid_message_ids,
+        }
         for key in ("archival_operations", "user_model_operations"):
             for index, operation in enumerate(parsed[key]):
                 if not isinstance(operation, dict):
                     raise SummaryGenerationError(f"{key}[{index}] must be an object")
-                ids = operation.get("source_event_ids", []) or []
-                if not isinstance(ids, list) or not ids:
-                    raise SummaryGenerationError(f"{key}[{index}].source_event_ids is required")
-                if any(str(value) not in valid_event_ids for value in ids):
-                    raise SummaryGenerationError(f"{key}[{index}].source_event_ids contains unknown event")
+                if "source_event_ids" in operation:
+                    raise SummaryGenerationError(f"{key}[{index}].source_event_ids is no longer supported")
+                raw_sources = operation.get("sources")
+                if raw_sources is None:
+                    raw_sources = []
+                if not isinstance(raw_sources, list):
+                    raise SummaryGenerationError(f"{key}[{index}].sources must be an array")
+                for source_index, source in enumerate(raw_sources):
+                    if not isinstance(source, dict):
+                        raise SummaryGenerationError(f"{key}[{index}].sources[{source_index}] must be an object")
+                    source_type = str(source.get("type", "")).strip()
+                    source_id = str(source.get("id", "")).strip()
+                    if source_type not in ALLOWED_MEMORY_SOURCE_TYPES or not source_id:
+                        raise SummaryGenerationError(f"{key}[{index}].sources[{source_index}] is invalid")
+                    if source_id not in valid_ids[source_type]:
+                        raise SummaryGenerationError(f"{key}[{index}].sources[{source_index}] contains unknown source")
+                operation["sources"] = normalize_memory_sources(raw_sources)
+                if key == "archival_operations":
+                    valid_raw = str(operation.get("valid_at", "")).strip()
+                    if not valid_raw:
+                        raise SummaryGenerationError(f"{key}[{index}].valid_at is required")
+                    try:
+                        valid_at = datetime.fromisoformat(valid_raw)
+                    except ValueError as exc:
+                        raise SummaryGenerationError(f"{key}[{index}].valid_at must use ISO 8601") from exc
+                    if valid_at.tzinfo is None:
+                        raise SummaryGenerationError(f"{key}[{index}].valid_at must include timezone")
+                    invalid_raw = operation.get("invalid_at")
+                    if invalid_raw is not None:
+                        invalid_text = str(invalid_raw).strip()
+                        if not invalid_text:
+                            raise SummaryGenerationError(f"{key}[{index}].invalid_at must be null or ISO 8601")
+                        try:
+                            invalid_at = datetime.fromisoformat(invalid_text)
+                        except ValueError as exc:
+                            raise SummaryGenerationError(
+                                f"{key}[{index}].invalid_at must use ISO 8601"
+                            ) from exc
+                        if invalid_at.tzinfo is None:
+                            raise SummaryGenerationError(f"{key}[{index}].invalid_at must include timezone")
+                        if valid_at >= invalid_at:
+                            raise SummaryGenerationError(
+                                f"{key}[{index}].valid_at must be earlier than invalid_at"
+                            )
         parsed["reason"] = str(parsed.get("reason", "")).strip()
         return parsed
 

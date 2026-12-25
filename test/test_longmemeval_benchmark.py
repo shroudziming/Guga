@@ -152,14 +152,6 @@ class LongMemEvalBenchmarkTest(unittest.TestCase):
             self.assertEqual(question_row["created_at"], "2026/01/02 (Fri) 09:30")
             self.assertEqual(result["question_date"], "2026/01/02 (Fri) 09:30")
             self.assertEqual(result["answer_session_ids"], ["history_session"])
-            manager = MemoryManager(memory_root=workspace.case_memory_root(case.case_id), enable_semantic=False)
-            manager.record_user_message(
-                "q_question_time_relative",
-                "今天",
-                created_at="2026/01/02 (Fri) 09:30",
-            )
-            self.assertEqual(manager._extract_query_day_with_source("今天", "q_question_time_relative"), ("2026-01-02", "semantic_relative_date"))
-
     def test_ingest_case_writes_only_to_benchmark_memory_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -251,7 +243,9 @@ class LongMemEvalBenchmarkTest(unittest.TestCase):
                                     "entity": "notebook preference",
                                     "description": "User likes blue notebooks.",
                                     "time_expression": "",
-                                    "end_unknown": True,
+                                    "start_at": "2026-08-18T10:00:00+08:00",
+                                    "end_at": "2026-08-18T10:01:00+08:00",
+                                    "time_granularity": "minute",
                                     "source_message_ids": [],
                                     "guga_reflection": {
                                         "appraisal": "This preference is worth remembering.",
@@ -279,7 +273,9 @@ class LongMemEvalBenchmarkTest(unittest.TestCase):
                                     "summary": "User likes blue notebooks.",
                                     "importance": 0.8,
                                     "confidence": 0.9,
-                                    "source_event_ids": [event_match.group(1)] if event_match else [],
+                                    "valid_at": "2026-08-18T10:00:00+08:00",
+                                    "invalid_at": None,
+                                    "sources": ([{"type": "semantic_event", "id": event_match.group(1)}] if event_match else []),
                                 }
                             ],
                             "user_model_operations": [],
@@ -562,9 +558,9 @@ class LongMemEvalBenchmarkTest(unittest.TestCase):
                                     "entity": "notebook preference",
                                     "description": "The user likes blue notebooks.",
                                     "time_expression": "",
-                                    "start_at": None,
-                                    "end_at": None,
-                                    "end_unknown": True,
+                                    "start_at": "2026-08-18T10:00:00+08:00",
+                                    "end_at": "2026-08-18T10:01:00+08:00",
+                                    "time_granularity": "minute",
                                     "source_message_ids": [],
                                     "confidence": 0.9,
                                 }

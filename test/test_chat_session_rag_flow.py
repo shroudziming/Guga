@@ -7,11 +7,13 @@ from time import perf_counter, sleep
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 
 from guga.chat.session import ChatSession
 from guga.memory.consolidation import MemoryConsolidationConfig
 from guga.memory.manager import MemoryManager
 from guga.rag.embedder import HashingEmbedder
+from guga.tools import ToolCall, ToolModelResponse, ToolRegistry, ToolSpec
 from guga.types import GenerationConfig
 
 
@@ -33,7 +35,9 @@ class FakeChatModel:
                             "entity": "work context",
                             "description": "用户在杭州工作，做后端开发。",
                             "time_expression": "",
-                            "end_unknown": True,
+                            "start_at": "2026-08-18T10:00:00+08:00",
+                            "end_at": "2026-08-18T10:01:00+08:00",
+                            "time_granularity": "minute",
                             "source_message_ids": [],
                             "guga_reflection": {
                                 "appraisal": "这项工作背景值得记住。",
@@ -62,7 +66,9 @@ class FakeChatModel:
                             "summary": "用户在杭州工作，做后端开发",
                             "importance": 0.8,
                             "confidence": 0.9,
-                            "source_event_ids": [event_match.group(1)] if event_match else [],
+                            "valid_at": "2026-08-18T10:00:00+08:00",
+                            "invalid_at": None,
+                            "sources": ([{"type": "semantic_event", "id": event_match.group(1)}] if event_match else []),
                         }
                     ],
                     "user_model_operations": [],
@@ -101,6 +107,152 @@ class FakeChatModel:
 
 
 class ChatSessionRagFlowTest(unittest.TestCase):
+    def test_stream_cancellation_after_partial_chunk_leaves_turn_incomplete(self) -> None:
+        class CancelAfterPartialModel:
+            def generate_reply_stream(self, messages, gen, cancel_event=None):
+                _ = messages, gen
+                yield "部分回复"
+                cancel_event.set()
+
+            def generate_reply(self, messages, gen):
+                _ = messages, gen
+                return "不应重试"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            memory_root = Path(tmp_dir)
+            manager = MemoryManager(memory_root=memory_root, enable_semantic=False)
+            cancel_event = Event()
+            session = ChatSession(
+                model=CancelAfterPartialModel(),
+                system_prompt="test",
+                generation=GenerationConfig(),
+                memory_manager=manager,
+                session_id="sess_cancel_partial",
+            )
+
+            chunks = list(session.reply_stream("取消部分回复", cancel_event=cancel_event))
+            manager.wait_for_background_tasks(timeout=3)
+
+            self.assertEqual(chunks, ["部分回复"])
+            rows = [
+                json.loads(line)
+                for line in (memory_root / "sessions" / "sess_cancel_partial.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["role"], "user")
+            self.assertEqual(rows[0]["metadata"], {})
+            self.assertEqual(session._active_turn_user_text, "")
+            self.assertEqual(session._active_turn_reference_time, "")
+
+    def test_stream_cancellation_before_empty_retry_leaves_turn_incomplete(self) -> None:
+        class CancelEmptyModel:
+            def __init__(self) -> None:
+                self.retry_calls = 0
+
+            def generate_reply_stream(self, messages, gen, cancel_event=None):
+                _ = messages, gen
+                cancel_event.set()
+                if False:
+                    yield ""
+
+            def generate_reply(self, messages, gen):
+                _ = messages, gen
+                self.retry_calls += 1
+                return "不应重试"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            memory_root = Path(tmp_dir)
+            manager = MemoryManager(memory_root=memory_root, enable_semantic=False)
+            model = CancelEmptyModel()
+            cancel_event = Event()
+            session = ChatSession(
+                model=model,
+                system_prompt="test",
+                generation=GenerationConfig(),
+                memory_manager=manager,
+                session_id="sess_cancel_empty",
+            )
+
+            chunks = list(session.reply_stream("取消空回复", cancel_event=cancel_event))
+            manager.wait_for_background_tasks(timeout=3)
+
+            self.assertEqual(chunks, [])
+            self.assertEqual(model.retry_calls, 0)
+            rows = [
+                json.loads(line)
+                for line in (memory_root / "sessions" / "sess_cancel_empty.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["role"], "user")
+            self.assertEqual(rows[0]["metadata"], {})
+            self.assertEqual(session._active_turn_user_text, "")
+            self.assertEqual(session._active_turn_reference_time, "")
+
+    def test_stream_persists_trace_with_one_reference_timestamp_and_two_rows(self) -> None:
+        class StreamToolModel:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.system_prompts: list[str] = []
+
+            def generate_reply_with_tools(self, messages, gen, tools):
+                _ = gen, tools
+                self.system_prompts.append(messages[0]["content"])
+                self.calls += 1
+                if self.calls == 1:
+                    return ToolModelResponse(
+                        content="",
+                        tool_calls=[ToolCall(id="call_other", name="guga_test_tool", arguments={"query": "项目"})],
+                    )
+                return ToolModelResponse(content="工具处理完成。", tool_calls=[])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            memory_root = Path(tmp_dir)
+            manager = MemoryManager(memory_root=memory_root, enable_semantic=False)
+            model = StreamToolModel()
+            registry = ToolRegistry(
+                [
+                    ToolSpec(
+                        name="guga_test_tool",
+                        description="test",
+                        parameters={
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}},
+                            "required": ["query"],
+                        },
+                        handler=lambda args: {"result": args["query"]},
+                    )
+                ]
+            )
+            session = ChatSession(
+                model=model,
+                system_prompt="test",
+                generation=GenerationConfig(),
+                memory_manager=manager,
+                session_id="sess_stream_trace",
+                tool_registry=registry,
+            )
+
+            chunks = list(
+                session.reply_stream(
+                    "读取项目",
+                    created_at="2026-08-19T10:00:00+08:00",
+                )
+            )
+            manager.wait_for_background_tasks(timeout=3)
+
+            self.assertEqual(chunks, ["工具处理完成。"])
+            rows = [
+                json.loads(line)
+                for line in (memory_root / "sessions" / "sess_stream_trace.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([row["created_at"] for row in rows], ["2026-08-19T10:00:00+08:00"] * 2)
+            self.assertIn("reference_time=2026-08-19T10:00:00+08:00", model.system_prompts[0])
+            turn = rows[0]["metadata"]["turn"]
+            self.assertEqual(turn["assistant_message_id"], rows[1]["id"])
+            self.assertEqual([item["tool"] for item in turn["tool_interactions"]], ["guga_test_tool"])
+            self.assertNotIn("temporal_context", turn)
+
     def test_reply_injects_memory_and_emits_debug_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             memory_root = Path(tmp_dir)
@@ -171,7 +323,9 @@ class ChatSessionRagFlowTest(unittest.TestCase):
                                     "entity": "work context",
                                     "description": "The user works on backend systems.",
                                     "time_expression": "",
-                                    "end_unknown": True,
+                                    "start_at": "2026-08-18T10:00:00+08:00",
+                                    "end_at": "2026-08-18T10:01:00+08:00",
+                                    "time_granularity": "minute",
                                     "source_message_ids": [],
                                     "guga_reflection": {
                                         "appraisal": "This work context is worth remembering.",
@@ -199,7 +353,9 @@ class ChatSessionRagFlowTest(unittest.TestCase):
                                     "summary": "The user works on backend systems.",
                                     "importance": 0.8,
                                     "confidence": 0.9,
-                                    "source_event_ids": [event_match.group(1)] if event_match else [],
+                                    "valid_at": "2026-08-18T10:00:00+08:00",
+                                    "invalid_at": None,
+                                    "sources": ([{"type": "semantic_event", "id": event_match.group(1)}] if event_match else []),
                                 }
                             ],
                             "user_model_operations": [],

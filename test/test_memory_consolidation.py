@@ -40,7 +40,9 @@ class ConsolidationModel:
                             "entity": "project report",
                             "description": "The user needs to submit the project report.",
                             "time_expression": "2026-07-03",
-                            "end_unknown": False,
+                            "start_at": "2026-07-03T00:00:00+08:00",
+                            "end_at": "2026-07-04T00:00:00+08:00",
+                            "time_granularity": "day",
                             "confidence": 0.91,
                             "source_message_ids": [],
                             "guga_reflection": reflection if include_reflection else {},
@@ -62,7 +64,11 @@ class ConsolidationModel:
             packet_text = prompt.split("Input packet:\n", 1)[1]
             packet, _ = json.JSONDecoder().raw_decode(packet_text)
             self.high_packets.append(packet)
-            source_event_ids = [str(packet["semantic_events"][-1]["id"])] if packet.get("semantic_events") else []
+            sources = (
+                [{"type": "semantic_event", "id": str(packet["semantic_events"][-1]["id"])}]
+                if packet.get("semantic_events")
+                else []
+            )
             if self.high_decision == "no_high_level_update":
                 return json.dumps(
                     {
@@ -81,7 +87,9 @@ class ConsolidationModel:
                             "summary": "The user has a project report deadline.",
                             "importance": 0.8,
                             "confidence": 0.88,
-                            "source_event_ids": source_event_ids,
+                            "sources": sources,
+                            "valid_at": "2026-07-03T00:00:00+08:00",
+                            "invalid_at": "2026-07-04T00:00:00+08:00",
                         }
                     ],
                     "user_model_operations": [
@@ -91,7 +99,7 @@ class ConsolidationModel:
                             "kind": "reminder_pattern",
                             "confidence": 0.8,
                             "stability": "recurring",
-                            "source_event_ids": source_event_ids,
+                            "sources": sources,
                         }
                     ],
                     "reason": "The low-level memories contain a stable reminder preference.",
@@ -156,9 +164,11 @@ def _reflection_packet() -> dict:
 class FixedLowLevelModel:
     def __init__(self, reflection: dict | None) -> None:
         self.reflection = reflection
+        self.prompts: list[str] = []
 
     def generate_reply(self, messages, gen):
-        _ = messages, gen
+        _ = gen
+        self.prompts.append(messages[-1]["content"])
         operation = {
                         "operation": "create",
                         "event_kind": "task",
@@ -167,8 +177,8 @@ class FixedLowLevelModel:
                         "description": "用户计划提交报告。",
                         "time_expression": "明天",
                         "start_at": "2026-07-16T00:00:00+08:00",
-                        "end_at": "2026-07-16T00:00:00+08:00",
-                        "end_unknown": False,
+                        "end_at": "2026-07-17T00:00:00+08:00",
+                        "time_granularity": "day",
                         "source_message_ids": ["msg_user"],
                         "confidence": 0.9,
                     }
@@ -184,11 +194,15 @@ class FixedLowLevelModel:
 
 
 class MemoryConsolidationTest(unittest.TestCase):
-    def _record_turns(self, manager: MemoryManager, session_id: str, count: int) -> None:
+    def _record_turns(self, manager: MemoryManager, session_id: str, count: int) -> list[str]:
+        user_ids: list[str] = []
         for index in range(count):
-            manager.record_user_message(session_id, f"turn {index}: submit project report on 2026-07-03")
+            user_ids.append(
+                manager.record_user_message(session_id, f"turn {index}: submit project report on 2026-07-03")
+            )
             manager.record_assistant_message(session_id, "noted")
             manager.finalize_turn(session_id)
+        return user_ids
 
     def test_low_level_prompt_injects_complete_skill_only_for_enabled_reflection(self) -> None:
         model = ConsolidationModel()
@@ -219,6 +233,178 @@ class MemoryConsolidationTest(unittest.TestCase):
 
         self.assertNotIn("UNIQUE_SKILL_MARKER", model.prompts[0])
 
+    def test_low_level_prompt_declares_temporal_evidence_priority(self) -> None:
+        model = FixedLowLevelModel(None)
+        summarizer = MemoryBankSummarizer(model=model, use_llm=True, retry_delays=())
+
+        summarizer.consolidate_low_level_memory(
+            _reflection_packet(),
+            include_guga_reflection=False,
+        )
+
+        self.assertIn(
+            "later explicit user correction > explicit absolute user time > temporal_context > existing memory time > model inference",
+            model.prompts[0],
+        )
+
+    def test_update_time_expression_requires_complete_interval(self) -> None:
+        class IncompleteUpdateModel:
+            def generate_reply(self, messages, gen):
+                _ = messages, gen
+                return json.dumps(
+                    {
+                        "semantic_event_operations": [
+                            {
+                                "operation": "update",
+                                "target_event_id": "evt_existing",
+                                "subject": "user",
+                                "time_expression": "改到明天",
+                                "source_message_ids": [],
+                            }
+                        ],
+                        "event_summaries": [],
+                    }
+                )
+
+        summarizer = MemoryBankSummarizer(model=IncompleteUpdateModel(), use_llm=True, retry_delays=())
+        packet = {
+            **_reflection_packet(),
+            "recent_active_events": [{"id": "evt_existing"}],
+        }
+
+        with self.assertRaisesRegex(SummaryGenerationError, "start_at"):
+            summarizer.consolidate_low_level_memory(packet, include_guga_reflection=False)
+
+    def test_high_level_archival_operation_requires_validity_interval(self) -> None:
+        class MissingValidityModel:
+            def generate_reply(self, messages, gen):
+                _ = messages, gen
+                return json.dumps(
+                    {
+                        "decision": "update_high_level_memory",
+                        "archival_operations": [
+                            {
+                                "topic": "interview",
+                                "summary": "用户正在准备面试",
+                                "importance": 0.8,
+                                "confidence": 0.9,
+                                "sources": [{"type": "semantic_event", "id": "evt_1"}],
+                            }
+                        ],
+                        "user_model_operations": [],
+                        "reason": "time-bound fact",
+                    },
+                    ensure_ascii=False,
+                )
+
+        summarizer = MemoryBankSummarizer(model=MissingValidityModel(), use_llm=True, retry_delays=())
+        with self.assertRaisesRegex(SummaryGenerationError, "valid_at"):
+            summarizer.consolidate_high_level_memory(
+                {
+                    "semantic_events": [{"id": "evt_1"}],
+                    "event_summaries": [],
+                    "archival_memory": [],
+                    "guga_user_model": {"insights": []},
+                }
+            )
+
+    def test_archival_update_persists_closed_and_open_validity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = MemoryManager(memory_root=Path(tmp), model=None, enable_semantic=False)
+            base = {
+                "topic": "interview",
+                "summary": "用户正在准备面试",
+                "importance": 0.8,
+                "confidence": 0.9,
+                "sources": [{"type": "semantic_event", "id": "evt_1"}],
+                "valid_at": "2026-08-18T10:00:00+08:00",
+            }
+            closed = manager._build_archival_update(
+                item={**base, "invalid_at": "2026-08-21T00:00:00+08:00"},
+                session_id="sess_archive",
+                batch_seq=1,
+                operation_index=0,
+            )
+            opened = manager._build_archival_update(
+                item={**base, "invalid_at": None},
+                session_id="sess_archive",
+                batch_seq=1,
+                operation_index=1,
+            )
+            self.assertEqual(closed["valid_at"], "2026-08-18T10:00:00+08:00")
+            self.assertEqual(closed["invalid_at"], "2026-08-21T00:00:00+08:00")
+            self.assertEqual(opened["invalid_at"], "")
+            for record in (closed, opened):
+                self.assertNotIn("raw_excerpt", record)
+                self.assertEqual(record["summary"], "用户正在准备面试")
+                normalized = manager._normalize_archival_record(record)
+                self.assertEqual(normalized["summary"], "用户正在准备面试")
+
+    def test_low_level_packet_includes_persisted_turn_temporal_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = MemoryManager(memory_root=Path(tmp), enable_semantic=False)
+            user_id = manager.record_user_message(
+                "sess_temporal",
+                "我计划明天交报告。",
+                created_at="2026-07-15T12:00:00+08:00",
+            )
+            assistant_id = manager.record_assistant_message(
+                "sess_temporal",
+                "记住了。",
+                created_at="2026-07-15T12:00:01+08:00",
+            )
+            manager.attach_turn_metadata(
+                session_id="sess_temporal",
+                user_message_id=user_id,
+                metadata={
+                    "turn": {
+                        "turn_id": "turn_temporal",
+                        "assistant_message_id": assistant_id,
+                        "temporal_context": {
+                            "source_message_id": user_id,
+                            "reference_time": "2026-07-15T12:00:00+08:00",
+                            "time_queries": [
+                                {
+                                    "raw_text": "明天",
+                                    "start_at": "2026-07-16T00:00:00+08:00",
+                                    "end_at": "2026-07-17T00:00:00+08:00",
+                                    "granularity": "day",
+                                }
+                            ],
+                        },
+                        "tool_interactions": [
+                            {
+                                "tool_call_id": "call_time_1",
+                                "tool": "memory_time_search",
+                                "arguments": {"query": "明天"},
+                                "ok": True,
+                                "returned_memory_ids": ["evt_1"],
+                                "error": {},
+                            }
+                        ],
+                    }
+                },
+            )
+
+            packet = manager._build_low_level_packet(
+                session_id="sess_temporal",
+                pending_turns=[
+                    {
+                        "turn_id": "turn_temporal",
+                        "user_message_id": user_id,
+                        "assistant_message_id": assistant_id,
+                    }
+                ],
+            )
+
+            turn = packet["new_turns"][0]
+            self.assertEqual(turn["turn_id"], "turn_temporal")
+            self.assertEqual(
+                turn["temporal_context"]["time_queries"][0]["start_at"],
+                "2026-07-16T00:00:00+08:00",
+            )
+            self.assertEqual(turn["tool_interactions"][0]["tool_call_id"], "call_time_1")
+
     def test_reflection_rejects_missing_empty_or_extra_fields(self) -> None:
         invalid_reflections = (
             None,
@@ -247,21 +433,49 @@ class MemoryConsolidationTest(unittest.TestCase):
                 consolidation_config=MemoryConsolidationConfig(batch_turns=10),
             )
 
-            self._record_turns(manager, "sess_batch", 9)
+            first_user_ids = self._record_turns(manager, "sess_batch", 9)
 
             state = json.loads((Path(tmp) / "consolidation_state.json").read_text(encoding="utf-8"))
             self.assertEqual(len(state["sessions"]["sess_batch"]["pending_turns"]), 9)
+            self.assertEqual(
+                state["sessions"]["sess_batch"]["last_completed_turn_id"],
+                f"turn_{first_user_ids[-1]}",
+            )
             self.assertEqual(model.prompts, [])
             self.assertTrue((Path(tmp) / "sessions" / "sess_batch.jsonl").exists())
             self.assertTrue((Path(tmp) / "session_memories.jsonl").exists())
 
-            self._record_turns(manager, "sess_batch", 1)
+            second_user_id = self._record_turns(manager, "sess_batch", 1)[0]
 
             state = json.loads((Path(tmp) / "consolidation_state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["sessions"]["sess_batch"]["batch_seq"], 1)
             self.assertEqual(state["sessions"]["sess_batch"]["pending_turns"], [])
             self.assertTrue(any("Low-level memory consolidation" in prompt for prompt in model.prompts))
             self.assertTrue(any("High-level memory consolidation" in prompt for prompt in model.prompts))
+            session_state = state["sessions"]["sess_batch"]
+            self.assertEqual(session_state["last_completed_turn_id"], f"turn_{second_user_id}")
+            self.assertEqual(session_state["last_consolidated_turn_id"], f"turn_{second_user_id}")
+
+    def test_interval_and_exit_consolidation_log_distinct_trigger_reasons(self) -> None:
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = MemoryManager(
+                memory_root=Path(tmp),
+                model=ConsolidationModel(),
+                enable_semantic=False,
+                debug=True,
+                debug_sink=logs.append,
+                consolidation_config=MemoryConsolidationConfig(batch_turns=2),
+            )
+            manager.record_user_message("sess_trigger", "第一轮", created_at="2026-08-18T10:00:00+08:00")
+            manager.record_assistant_message(
+                "sess_trigger", "已记录。", created_at="2026-08-18T10:01:00+08:00"
+            )
+            manager.finalize_turn_async("sess_trigger")
+            manager.wait_for_background_tasks()
+            self.assertFalse(any('"trigger_reason":"interval"' in line for line in logs))
+            manager.consolidate_until_settled("sess_trigger", retry_delays=())
+            self.assertTrue(any('"trigger_reason":"exit"' in line for line in logs))
 
     def test_low_level_consolidation_can_omit_guga_reflection_for_benchmark(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -317,7 +531,9 @@ class MemoryConsolidationTest(unittest.TestCase):
                         "subject": "user",
                         "entity": "mortgage preapproval",
                         "description": "用户当前的房贷预批额度为四十万美元。",
-                        "end_unknown": True,
+                        "start_at": "2026-07-01T09:00:00+08:00",
+                        "end_at": "2026-07-01T09:01:00+08:00",
+                        "time_granularity": "minute",
                     }
                 ],
                 session_id="sess_current",
@@ -331,7 +547,9 @@ class MemoryConsolidationTest(unittest.TestCase):
                         "subject": "user",
                         "entity": "dentist appointment",
                         "description": "用户周日看牙。",
-                        "end_unknown": False,
+                        "start_at": "2026-07-12T10:00:00+08:00",
+                        "end_at": "2026-07-12T11:00:00+08:00",
+                        "time_granularity": "hour",
                     }
                 ],
                 session_id="sess_cancelled",
@@ -345,8 +563,8 @@ class MemoryConsolidationTest(unittest.TestCase):
             (root / "archival_memory.jsonl").write_text(
                 "\n".join(
                     [
-                        json.dumps({"id": "mem_current", "summary": "当前额度", "source_event_ids": [active_id], "status": "active"}),
-                        json.dumps({"id": "mem_cancelled", "summary": "周日看牙", "source_event_ids": [cancelled_id], "status": "active"}),
+                        json.dumps({"id": "mem_current", "summary": "当前额度", "sources": [{"type": "semantic_event", "id": active_id}], "status": "active"}),
+                        json.dumps({"id": "mem_cancelled", "summary": "周日看牙", "sources": [{"type": "semantic_event", "id": cancelled_id}], "status": "active"}),
                     ]
                 )
                 + "\n",
@@ -377,7 +595,9 @@ class MemoryConsolidationTest(unittest.TestCase):
                         "entity": "房贷预批额度",
                         "description": "用户的房贷预批额度为三十五万美元。",
                         "time_expression": "",
-                        "end_unknown": True,
+                        "start_at": "2026-07-01T09:00:00+08:00",
+                        "end_at": "2026-07-01T09:01:00+08:00",
+                        "time_granularity": "minute",
                         "reference_created_at": "2026-07-01T09:00:00+08:00",
                     }
                 ],
@@ -395,7 +615,9 @@ class MemoryConsolidationTest(unittest.TestCase):
                             "entity": f"无关任务{index}",
                             "description": f"用户需要完成无关任务{index}。",
                             "time_expression": "",
-                            "end_unknown": True,
+                            "start_at": f"2026-07-{index + 2:02d}T09:00:00+08:00",
+                            "end_at": f"2026-07-{index + 2:02d}T09:01:00+08:00",
+                            "time_granularity": "minute",
                             "reference_created_at": "2026-07-02T09:00:00+08:00",
                         }
                     ],
@@ -447,7 +669,9 @@ class MemoryConsolidationTest(unittest.TestCase):
                         "subject": "user",
                         "entity": "dentist appointment",
                         "description": "用户周日看牙。",
-                        "end_unknown": False,
+                        "start_at": "2026-07-12T10:00:00+08:00",
+                        "end_at": "2026-07-12T11:00:00+08:00",
+                        "time_granularity": "hour",
                     }
                 ],
                 session_id="sess_old",
@@ -518,7 +742,10 @@ class MemoryConsolidationTest(unittest.TestCase):
             state = json.loads((Path(tmp) / "consolidation_state.json").read_text(encoding="utf-8"))
             session_state = state["sessions"]["sess_bad_high"]
             self.assertEqual(session_state["pending_turns"], [])
-            self.assertEqual(session_state["pending_high_level"]["batch_seq"], 1)
+            self.assertNotIn("pending_high_level", session_state)
+            self.assertEqual(session_state["active_batch"]["batch_seq"], 1)
+            self.assertEqual(session_state["active_batch"]["stage"], "high")
+            self.assertEqual(session_state["active_batch"]["status"], "pending_retry")
             self.assertTrue((Path(tmp) / "semantic_events.jsonl").exists())
             self.assertTrue((Path(tmp) / "event_summaries.jsonl").exists())
             self.assertFalse((Path(tmp) / "archival_memory.jsonl").exists())
@@ -559,8 +786,12 @@ class MemoryConsolidationTest(unittest.TestCase):
                 consolidation_config=MemoryConsolidationConfig(batch_turns=1),
             )
             first.summarizer.retry_delays = ()
-            self._record_turns(first, "sess_restart_high", 1)
+            turn_id = f"turn_{self._record_turns(first, 'sess_restart_high', 1)[0]}"
             event_count = len((root / "semantic_events.jsonl").read_text(encoding="utf-8").splitlines())
+            failed_state = json.loads((root / "consolidation_state.json").read_text(encoding="utf-8"))
+            failed_batch = failed_state["sessions"]["sess_restart_high"]["active_batch"]
+            self.assertEqual(failed_batch["trigger_reason"], "interval")
+            self.assertEqual(failed_batch["turn_ids"], [turn_id])
 
             recovery_model = ConsolidationModel(high_decision="no_high_level_update")
             recovered = MemoryManager(
@@ -577,9 +808,11 @@ class MemoryConsolidationTest(unittest.TestCase):
             low_calls = [prompt for prompt in recovery_model.prompts if "Low-level memory consolidation" in prompt]
             self.assertEqual(low_calls, [])
             self.assertIsNone(session_state["active_batch"])
+            self.assertEqual(session_state["last_completed_turn_id"], turn_id)
+            self.assertEqual(session_state["last_consolidated_turn_id"], turn_id)
             self.assertEqual(len((root / "semantic_events.jsonl").read_text(encoding="utf-8").splitlines()), event_count)
 
-    def test_pending_high_level_retry_does_not_repeat_stage_one(self) -> None:
+    def test_high_level_retry_does_not_repeat_stage_one(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             model = RetryHighLevelModel()
             manager = MemoryManager(
@@ -597,7 +830,8 @@ class MemoryConsolidationTest(unittest.TestCase):
             events = (Path(tmp) / "semantic_events.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(low_prompts), 1)
             self.assertEqual(len(events), 1)
-            self.assertIsNone(state["sessions"]["sess_retry_high"]["pending_high_level"])
+            self.assertNotIn("pending_high_level", state["sessions"]["sess_retry_high"])
+            self.assertIsNone(state["sessions"]["sess_retry_high"]["active_batch"])
             self.assertEqual(state["sessions"]["sess_retry_high"]["consolidation_batches"], 1)
 
     def test_chat_session_flush_consolidates_incomplete_batch(self) -> None:
@@ -721,6 +955,100 @@ class MemoryConsolidationTest(unittest.TestCase):
         self.assertEqual(model.calls, 2)
         self.assertEqual(summarizer.last_structured_attempts[0]["error_type"], "schema")
 
+    def test_high_level_sources_can_reference_summaries_and_messages_or_be_empty(self) -> None:
+        class UnifiedSourceModel:
+            def generate_reply(self, messages, gen):
+                _ = messages, gen
+                return json.dumps(
+                    {
+                        "decision": "update_high_level_memory",
+                        "archival_operations": [
+                            {
+                                "topic": "memory_design",
+                                "summary": "用户希望记忆保留被修正的余地。",
+                                "importance": 0.8,
+                                "confidence": 0.9,
+                                "valid_at": "2026-08-18T10:00:00+08:00",
+                                "invalid_at": None,
+                                "sources": [
+                                    {"type": "event_summary", "id": "summary_1"},
+                                    {"type": "message", "id": "msg_1"},
+                                ],
+                            }
+                        ],
+                        "user_model_operations": [
+                            {
+                                "operation": "upsert",
+                                "statement": "用户希望记忆保留被修正的余地。",
+                                "kind": "preference",
+                                "confidence": 0.9,
+                                "stability": "moderate",
+                                "sources": [],
+                            }
+                        ],
+                        "reason": "保留有价值的记忆设计偏好。",
+                    }
+                )
+
+        summarizer = MemoryBankSummarizer(model=UnifiedSourceModel(), use_llm=True, retry_delays=())
+
+        result = summarizer.consolidate_high_level_memory(
+            {
+                "semantic_events": [],
+                "event_summaries": [
+                    {
+                        "id": "summary_1",
+                        "summary": "用户希望记忆保留被修正的余地。",
+                        "source_message_ids": ["msg_1"],
+                    }
+                ],
+                "archival_memory": [],
+                "guga_user_model": {"insights": []},
+            }
+        )
+
+        self.assertEqual(
+            result["archival_operations"][0]["sources"],
+            [
+                {"type": "event_summary", "id": "summary_1"},
+                {"type": "message", "id": "msg_1"},
+            ],
+        )
+        self.assertEqual(result["user_model_operations"][0]["sources"], [])
+
+    def test_high_level_rejects_legacy_source_event_ids(self) -> None:
+        class LegacySourceModel:
+            def generate_reply(self, messages, gen):
+                _ = messages, gen
+                return json.dumps(
+                    {
+                        "decision": "update_high_level_memory",
+                        "archival_operations": [
+                            {
+                                "topic": "legacy",
+                                "summary": "旧来源格式。",
+                                "importance": 0.5,
+                                "confidence": 0.5,
+                                "source_event_ids": ["evt_1"],
+                            }
+                        ],
+                        "user_model_operations": [],
+                        "reason": "旧格式",
+                    }
+                )
+
+        summarizer = MemoryBankSummarizer(model=LegacySourceModel(), use_llm=True, retry_delays=())
+
+        with self.assertRaisesRegex(SummaryGenerationError, "source_event_ids is no longer supported"):
+            summarizer.consolidate_high_level_memory(
+                {
+                    "semantic_events": [{"id": "evt_1", "source_message_ids": []}],
+                    "event_summaries": [],
+                    "archival_memory": [],
+                    "guga_user_model": {"insights": []},
+                }
+            )
+
     def test_create_discards_model_supplied_target_event_id(self) -> None:
         class CreateModel:
             def generate_reply(self, messages, gen):
@@ -737,8 +1065,8 @@ class MemoryConsolidationTest(unittest.TestCase):
                                 "description": "The user will submit the project report.",
                                 "time_expression": "tomorrow",
                                 "start_at": "2026-07-16T00:00:00+08:00",
-                                "end_at": "2026-07-16T00:00:00+08:00",
-                                "end_unknown": False,
+                                "end_at": "2026-07-17T00:00:00+08:00",
+                                "time_granularity": "day",
                                 "source_message_ids": [],
                                 "confidence": 0.9,
                             }

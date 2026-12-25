@@ -7,9 +7,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 from threading import RLock
 from time import perf_counter, sleep
+from typing import Any
 from uuid import uuid4
 
 from guga.config import (
@@ -31,8 +33,20 @@ from guga.memory.event_summary_store import EventSummaryStore
 from guga.memory.forgetting import normalize_memorybank_fields, refresh_jsonl_retention, reinforce_jsonl_records, retention_score
 from guga.memory.semantic_events import SemanticEventStore
 from guga.memory_source_validity import active_event_ids, uses_only_active_event_sources
+from guga.memory_sources import normalize_memory_sources
 from guga.memory.summarizer import MemoryBankSummarizer, SummaryGenerationError
-from guga.memory.time_utils import apply_temporal_fields, day_bucket as time_day_bucket, extract_semantic_time, now_beijing, now_beijing_iso, parse_datetime
+from guga.memory.temporal_retrieval import (
+    TemporalQueryValidationError,
+    parse_time_queries,
+    search_temporal_records,
+)
+from guga.memory.time_utils import (
+    apply_temporal_fields,
+    day_bucket as time_day_bucket,
+    format_beijing,
+    now_beijing_iso,
+    parse_datetime,
+)
 from guga.memory.user_model import GugaUserModelStore
 from guga.rag.faiss_store import IncompatibleIndexError
 from guga.rag.pipeline import RagPipeline
@@ -44,18 +58,10 @@ from guga.utils.paths import memory_data_dir, rag_documents_dir
 @dataclass(frozen=True)
 class _QueryPlan:
     route: str
-    time_hints: dict[str, str | bool]
     reason: str = ""
-    day: str = ""
-    preferred_session_id: str = ""
 
-    def as_debug_payload(self) -> dict[str, str | bool]:
-        payload: dict[str, str | bool] = {"route": self.route, "reason": self.reason}
-        if self.day:
-            payload["day"] = self.day
-        if self.preferred_session_id:
-            payload["preferred_session_id"] = self.preferred_session_id
-        return payload
+    def as_debug_payload(self) -> dict[str, str]:
+        return {"route": self.route, "reason": self.reason}
 
 
 class _SessionStore:
@@ -89,6 +95,27 @@ class _SessionStore:
         with target.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
         return message_id
+
+    def merge_message_metadata(self, session_id: str, message_id: str, metadata: dict) -> None:
+        target = self.session_dir / f"{session_id}.jsonl"
+        rows = []
+        found = False
+        for line in target.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if str(row.get("id", "")) == message_id:
+                row["metadata"] = {**dict(row.get("metadata", {}) or {}), **metadata}
+                found = True
+            rows.append(row)
+        if not found:
+            raise ValueError(f"session message not found: {message_id}")
+        temporary = target.with_suffix(".jsonl.tmp")
+        temporary.write_text(
+            "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(target)
 
 
 class MemoryManager:
@@ -180,8 +207,7 @@ class MemoryManager:
         self.summarizer = MemoryBankSummarizer(model=model)
         self.consolidation_config = (consolidation_config or MemoryConsolidationConfig()).normalized()
         self.session_store = _SessionStore(self.memory_root / "sessions")
-        self._turn_state: dict[str, dict[str, str]] = {}
-        self._date_context_by_session: dict[str, str] = {}
+        self._turn_state: dict[str, dict[str, Any]] = {}
         self._turn_state_lock = RLock()
         self._finalize_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guga-memory")
         self._finalize_futures: list[Future] = []
@@ -198,6 +224,74 @@ class MemoryManager:
                 debug_hook=self._debug_pipeline,
             )
 
+    def search_time_context(
+        self,
+        *,
+        session_id: str,
+        user_text: str,
+        reference_time: str,
+        time_queries: object,
+    ) -> dict[str, Any]:
+        started = perf_counter()
+        try:
+            queries = parse_time_queries(time_queries)
+        except TemporalQueryValidationError as exc:
+            error = exc.as_tool_error()
+            self._debug(
+                session_id,
+                f"time_search status=invalid error={json.dumps(error, ensure_ascii=False)}",
+            )
+            return {"ok": False, "type": "time_context", "error": error}
+        try:
+            records = self._load_temporal_records()
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            error = {
+                "code": "TEMPORAL_STORE_READ_FAILED",
+                "message": str(exc),
+                "query_index": -1,
+            }
+            self._debug(
+                session_id,
+                f"time_search status=storage_failed error={json.dumps(error, ensure_ascii=False)}",
+            )
+            return {"ok": False, "type": "time_context", "error": error}
+
+        embedder = self.rag_pipeline.embedder if self.rag_pipeline is not None else None
+        result = search_temporal_records(queries, records, user_text, embedder, self.top_k)
+        returned_ids = [
+            match["record_id"]
+            for group in result["queries"]
+            for match in group["matches"]
+        ]
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        self._debug(
+            session_id,
+            "time_search " + json.dumps(
+                {
+                    "status": "success",
+                    "reference_time": reference_time,
+                    "time_queries": [query.as_dict() for query in queries],
+                    "candidate_count": result["candidate_count"],
+                    "returned_memory_ids": returned_ids,
+                    "ranking_model": (
+                        getattr(embedder, "model_name", type(embedder).__name__)
+                        if embedder is not None and result["candidate_count"]
+                        else "deterministic_fallback"
+                    ),
+                    "ranking_degraded": result["ranking_degraded"],
+                    "duration_ms": elapsed_ms,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+        return {
+            "ok": True,
+            "type": "time_context",
+            "reference_time": reference_time,
+            **result,
+        }
+
     def _default_agent_identity(self) -> AgentIdentity:
         return AgentIdentity(
             agent_id="default",
@@ -210,24 +304,17 @@ class MemoryManager:
         if self.agent_identity is None:
             return
         manifest_path = self.memory_root / "agent_manifest.json"
-        legacy_revision = None
         if manifest_path.exists():
             payload = json.loads(manifest_path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError(f"agent manifest must be an object: {manifest_path}")
             schema_version = payload.get("schema_version")
-            if type(schema_version) is not int or schema_version not in {1, 2}:
+            if type(schema_version) is not int or schema_version != 2:
                 raise ValueError(f"unsupported agent manifest schema in {manifest_path}")
-            expected_keys = (
-                {"schema_version", "agent_id", "persona_source", "persona_fingerprint", "created_at"}
-                if schema_version == 1
-                else {"schema_version", "agent_id", "created_at"}
-            )
+            expected_keys = {"schema_version", "agent_id", "created_at"}
             if set(payload) != expected_keys:
                 raise ValueError(f"invalid agent manifest keys in {manifest_path}")
             required_strings = {"agent_id", "created_at"}
-            if schema_version == 1:
-                required_strings.update({"persona_source", "persona_fingerprint"})
             if any(
                 not isinstance(payload[key], str) or not payload[key].strip()
                 for key in required_strings
@@ -238,12 +325,6 @@ class MemoryManager:
             if payload["agent_id"] != self.agent_identity.agent_id:
                 raise ValueError("agent manifest mismatch for agent_id")
             created_at = payload["created_at"]
-            if schema_version == 1:
-                legacy_revision = (
-                    payload["persona_source"],
-                    payload["persona_fingerprint"],
-                    created_at,
-                )
         else:
             created_at = now_beijing_iso()
         self._write_json_atomically(
@@ -254,8 +335,6 @@ class MemoryManager:
                 "created_at": created_at,
             },
         )
-        if legacy_revision and legacy_revision[1]:
-            self._record_persona_revision(*legacy_revision)
         self._record_persona_revision()
 
     def _write_json_atomically(self, path: Path, payload: dict) -> None:
@@ -302,7 +381,7 @@ class MemoryManager:
         Retrieval steps:
             1) Load active records used to resolve semantic hit metadata.
             2) Retrieve BGE-M3 chunk hits from RagPipeline (memory + documents).
-            3) Apply deterministic lifecycle, time, and prompt-noise filters.
+            3) Apply deterministic lifecycle and prompt-noise filters.
 
         Args:
             user_text: Current user query text.
@@ -319,13 +398,11 @@ class MemoryManager:
         current_turn_ids = self._current_turn_ids(session_id)
         records = self._load_archival_records()
         query_plan = self._build_query_plan(user_text, session_id, records)
-        if query_plan.route == "recent_turn":
-            records.extend(self._load_session_message_records(session_id))
-        records = self._records_for_query_plan(records, query_plan, session_id)
-        time_hints = query_plan.time_hints
+        if query_plan.route == "portrait":
+            records = []
         self._debug(
             session_id,
-            f"retrieve_start query={json.dumps(user_text, ensure_ascii=False)} top_k={self.top_k} doc_top_k={self.document_top_k} candidates={len(records)} min_score={self.memory_min_score:.2f} current_turn_factor={self.current_turn_score_factor:.2f} query_plan={json.dumps(query_plan.as_debug_payload(), ensure_ascii=False)} time_hints={json.dumps(time_hints, ensure_ascii=False)}",
+            f"retrieve_start query={json.dumps(user_text, ensure_ascii=False)} top_k={self.top_k} doc_top_k={self.document_top_k} candidates={len(records)} min_score={self.memory_min_score:.2f} current_turn_factor={self.current_turn_score_factor:.2f} query_plan={json.dumps(query_plan.as_debug_payload(), ensure_ascii=False)}",
         )
 
         semantic_memory_hits, semantic_document_hits = self._retrieve_semantic(user_text=user_text, session_id=session_id)
@@ -334,10 +411,7 @@ class MemoryManager:
             semantic_memory_hits,
             records,
             current_turn_ids=current_turn_ids,
-            time_hints=time_hints,
-            session_id=session_id,
         )
-        merged_memory_hits = self._dedupe_semantic_event_overlaps(merged_memory_hits, query_plan)
         self._reinforce_recalled_memories(merged_memory_hits, session_id=session_id, query=user_text, current_turn_ids=current_turn_ids)
         document_hits = self._to_document_hits(semantic_document_hits)
         current_event_ids = active_event_ids(self.semantic_event_store.load_all())
@@ -498,9 +572,6 @@ class MemoryManager:
             state["user_text"] = text
             state["user_message_id"] = message_id
             state["session_memory_id"] = turn_payload["id"]
-            parsed_created_at = parse_datetime(created_at)
-            if parsed_created_at is not None:
-                self._date_context_by_session[session_id] = parsed_created_at.date().isoformat()
         self._debug(session_id, f"ingest role=user message_id={message_id}")
         return message_id
 
@@ -539,6 +610,15 @@ class MemoryManager:
                 state["assistant_session_memory_id"] = turn_payload["id"]
         self._debug(session_id, f"ingest role=assistant message_id={message_id}")
         return message_id
+
+    def attach_turn_metadata(self, *, session_id: str, user_message_id: str, metadata: dict) -> None:
+        self.session_store.merge_message_metadata(session_id, user_message_id, metadata)
+        turn = dict(metadata.get("turn", {}) or {})
+        with self._turn_state_lock:
+            state = self._turn_state.setdefault(session_id, {})
+            state["turn_id"] = str(turn.get("turn_id", f"turn_{user_message_id}"))
+            state["temporal_context"] = dict(turn.get("temporal_context", {}) or {})
+            state["tool_interactions"] = list(turn.get("tool_interactions", []) or [])
 
     def finalize_turn(self, session_id: str) -> None:
         """Finalize one turn: optional archival writeback and index update.
@@ -583,9 +663,13 @@ class MemoryManager:
         for future in futures:
             future.result(timeout=timeout)
 
-    def flush_session_memory(self, session_id: str) -> dict[str, int]:
+    def flush_session_memory(self, session_id: str, trigger_reason: str = "manual") -> dict[str, Any]:
         """Force consolidation for any pending completed turns in a session."""
-        return self._consolidate_pending_turns(session_id=session_id, force=True)
+        return self._consolidate_pending_turns(
+            session_id=session_id,
+            force=True,
+            trigger_reason=trigger_reason,
+        )
 
     def consolidate_until_settled(
         self,
@@ -596,7 +680,7 @@ class MemoryManager:
         progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Synchronously settle one session's ordered memory chain."""
-        result = self.flush_session_memory(session_id)
+        result = self.flush_session_memory(session_id, trigger_reason="exit")
         while not bool(result.get("memory_complete", False)):
             cycle = int(result.get("retry_cycle", 0) or 0)
             stage = str(result.get("pending_stage", ""))
@@ -610,16 +694,20 @@ class MemoryManager:
             if retry_delays:
                 delay_index = min(max(cycle - 1, 0), len(retry_delays) - 1)
                 sleep(max(float(retry_delays[delay_index]), 0.0))
-            result = self._consolidate_pending_turns(session_id=session_id, force=True)
+            result = self._consolidate_pending_turns(
+                session_id=session_id,
+                force=True,
+                trigger_reason="exit",
+            )
             if bool(result.get("memory_complete", False)) and progress is not None:
                 progress({"phase": "stage_retry_succeeded", "stage": stage, "cycle": cycle + 1})
         return result
 
-    def _pop_turn_state(self, session_id: str) -> dict[str, str]:
+    def _pop_turn_state(self, session_id: str) -> dict[str, Any]:
         with self._turn_state_lock:
             return dict(self._turn_state.pop(session_id, {}))
 
-    def _finalize_turn_state(self, session_id: str, state: dict[str, str]) -> None:
+    def _finalize_turn_state(self, session_id: str, state: dict[str, Any]) -> None:
         started = perf_counter()
         session_memory_payload = self._load_memory_by_id(self.session_memory_file, state.get("session_memory_id", ""))
         if session_memory_payload and self.rag_pipeline is not None:
@@ -636,48 +724,49 @@ class MemoryManager:
         elapsed_ms = int((perf_counter() - started) * 1000)
         self._debug(session_id, f"writeback status=pending_turn_added pending={pending_count} latency_ms={elapsed_ms}")
         if pending_count >= self.consolidation_config.batch_turns:
-            self._consolidate_pending_turns(session_id=session_id, force=False)
+            self._consolidate_pending_turns(
+                session_id=session_id,
+                force=False,
+                trigger_reason="interval",
+            )
 
-    def _append_pending_turn(self, *, session_id: str, state: dict[str, str]) -> int:
+    def _append_pending_turn(self, *, session_id: str, state: dict[str, Any]) -> int:
         if not state.get("user_message_id"):
             return 0
         with self._turn_state_lock:
             payload = self._read_consolidation_state()
             session_state = self._session_consolidation_state(payload, session_id)
             target = "queued_turns" if isinstance(session_state.get("active_batch"), dict) else "pending_turns"
+            user_message_id = str(state.get("user_message_id", ""))
+            turn_id = str(state.get("turn_id") or f"turn_{user_message_id}")
             session_state[target].append(
                 {
-                    "user_message_id": state.get("user_message_id", ""),
+                    "turn_id": turn_id,
+                    "user_message_id": user_message_id,
                     "assistant_message_id": state.get("assistant_message_id", ""),
                     "session_memory_id": state.get("session_memory_id", ""),
                     "created_at": str(self._load_memory_by_id(self.session_memory_file, state.get("session_memory_id", "")).get("created_at", "")),
                 }
             )
             session_state["completed_turns"] = int(session_state.get("completed_turns", 0) or 0) + 1
+            session_state["last_completed_turn_id"] = turn_id
             pending_count = len(session_state[target])
             self._write_consolidation_state(payload)
             return pending_count
 
-    def _consolidate_pending_turns(self, *, session_id: str, force: bool) -> dict[str, Any]:
+    def _consolidate_pending_turns(
+        self,
+        *,
+        session_id: str,
+        force: bool,
+        trigger_reason: str,
+    ) -> dict[str, Any]:
         with self._turn_state_lock:
             payload = self._read_consolidation_state()
             session_state = self._session_consolidation_state(payload, session_id)
             active = session_state.get("active_batch")
             if not isinstance(active, dict):
                 active = None
-            legacy_high = session_state.get("pending_high_level")
-            if active is None and isinstance(legacy_high, dict):
-                active = {
-                    "batch_seq": int(legacy_high.get("batch_seq", 0) or 0),
-                    "stage": "high",
-                    "status": "pending_retry",
-                    "attempt_count": 0,
-                    "retry_cycle": 0,
-                    "turns": [],
-                    "low_level_updates": int(legacy_high.get("low_level_updates", 0) or 0),
-                }
-                session_state["active_batch"] = active
-                self._write_consolidation_state(payload)
             pending_turns = list(session_state.get("pending_turns", []) or [])
             if active is None and not pending_turns:
                 return self._consolidation_result(session_state, status="idle")
@@ -687,6 +776,11 @@ class MemoryManager:
                 self._debug(session_id, "consolidation_skipped reason=no_llm_model")
                 return self._consolidation_result(session_state, status="no_llm")
             if active is None:
+                turn_ids = [
+                    str(turn.get("turn_id", ""))
+                    for turn in pending_turns
+                    if str(turn.get("turn_id", ""))
+                ]
                 active = {
                     "batch_seq": int(session_state.get("batch_seq", 0) or 0) + 1,
                     "stage": "low",
@@ -694,10 +788,26 @@ class MemoryManager:
                     "attempt_count": 0,
                     "retry_cycle": 0,
                     "turns": pending_turns,
+                    "turn_ids": turn_ids,
+                    "trigger_reason": trigger_reason,
                 }
                 session_state["active_batch"] = active
                 session_state["pending_turns"] = []
                 self._write_consolidation_state(payload)
+                self._debug(
+                    session_id,
+                    "consolidation_trigger "
+                    + json.dumps(
+                        {
+                            "batch_seq": active["batch_seq"],
+                            "trigger_reason": trigger_reason,
+                            "turn_ids": turn_ids,
+                            "pending_count": len(pending_turns),
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                )
 
         batch_seq = int(active.get("batch_seq", 0) or 0)
         if str(active.get("stage", "low")) == "high":
@@ -769,8 +879,11 @@ class MemoryManager:
             if not isinstance(active, dict) or int(active.get("batch_seq", 0) or 0) != batch_seq:
                 return self._consolidation_result(session_state, status="stale")
             low_updates = int(active.get("low_level_updates", 0) or 0)
+            active_trigger_reason = str(active.get("trigger_reason") or "manual")
+            turn_ids = [str(value) for value in active.get("turn_ids", []) if str(value)]
+            if turn_ids:
+                session_state["last_consolidated_turn_id"] = turn_ids[-1]
             session_state["active_batch"] = None
-            session_state["pending_high_level"] = None
             session_state["pending_turns"] = list(session_state.get("queued_turns", []) or [])
             session_state["queued_turns"] = []
             session_state["batch_seq"] = batch_seq
@@ -785,10 +898,28 @@ class MemoryManager:
             result = self._consolidation_result(session_state, status="complete")
         self._debug(
             session_id,
-            f"consolidation_done batch_seq={batch_seq} low_updates={low_updates} high_updates={high_counts['high_level_updates']} high_noops={high_counts['high_level_noops']}",
+            "consolidation_done "
+            + json.dumps(
+                {
+                    "batch_seq": batch_seq,
+                    "trigger_reason": active_trigger_reason,
+                    "turn_ids": turn_ids,
+                    "last_completed_turn_id": session_state["last_completed_turn_id"],
+                    "last_consolidated_turn_id": session_state["last_consolidated_turn_id"],
+                    "low_updates": low_updates,
+                    "high_updates": high_counts["high_level_updates"],
+                    "high_noops": high_counts["high_level_noops"],
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
         )
         if should_continue:
-            return self._consolidate_pending_turns(session_id=session_id, force=force)
+            return self._consolidate_pending_turns(
+                session_id=session_id,
+                force=force,
+                trigger_reason=active_trigger_reason,
+            )
         return result
 
     def _mark_active_batch_failure(
@@ -817,11 +948,6 @@ class MemoryManager:
                     "response_hash": str(getattr(error, "response_hash", "")),
                 }
             )
-            if stage == "high":
-                state["pending_high_level"] = {
-                    "batch_seq": batch_seq,
-                    "low_level_updates": int(active.get("low_level_updates", 0) or 0),
-                }
             self._write_consolidation_state(payload)
 
     def _current_consolidation_result(self, session_id: str, *, status: str) -> dict[str, Any]:
@@ -949,11 +1075,14 @@ class MemoryManager:
             operations=result.get("semantic_event_operations", []) or [],
             fallback_source_ids=source_message_ids,
         )
-        outcome = self.semantic_event_store.apply_operations(
-            operations=operations,
-            session_id=session_id,
-            include_guga_reflection=self.consolidation_config.include_guga_reflection,
-        )
+        try:
+            outcome = self.semantic_event_store.apply_operations(
+                operations=operations,
+                session_id=session_id,
+                include_guga_reflection=self.consolidation_config.include_guga_reflection,
+            )
+        except ValueError as exc:
+            raise SummaryGenerationError(f"invalid semantic event operation: {exc}") from exc
         changed_ids = set(outcome.created_event_ids + outcome.updated_event_ids + outcome.deactivated_event_ids)
         all_events = self.semantic_event_store.load_all()
         current_event_ids = active_event_ids(all_events)
@@ -968,14 +1097,17 @@ class MemoryManager:
         for item in result.get("event_summaries", []) or []:
             if not isinstance(item, dict):
                 continue
-            payload = self.event_summary_store.upsert_batch_summary(
-                session_id=session_id,
-                batch_seq=batch_seq,
-                payload=item,
-                source_message_ids=source_message_ids,
-                event_result=outcome,
-                covered_events=changed_events,
-            )
+            try:
+                payload = self.event_summary_store.upsert_batch_summary(
+                    session_id=session_id,
+                    batch_seq=batch_seq,
+                    payload=item,
+                    source_message_ids=source_message_ids,
+                    event_result=outcome,
+                    covered_events=changed_events,
+                )
+            except ValueError as exc:
+                raise SummaryGenerationError(f"invalid event summary: {exc}") from exc
             if payload:
                 updates += 1
                 if self.rag_pipeline is not None:
@@ -1074,30 +1206,38 @@ class MemoryManager:
         if not summary:
             return {}
         now = now_beijing_iso()
-        source_event_ids = [str(value) for value in (item.get("source_event_ids") or []) if str(value)]
-        if not source_event_ids:
-            return {}
+        sources = normalize_memory_sources(item.get("sources"))
+        valid_at_value = parse_datetime(str(item.get("valid_at", "")))
+        invalid_raw = item.get("invalid_at")
+        invalid_at_value = parse_datetime(str(invalid_raw)) if invalid_raw else None
+        if valid_at_value is None or (invalid_raw and invalid_at_value is None):
+            raise SummaryGenerationError("invalid archival validity interval")
+        if invalid_at_value is not None and valid_at_value >= invalid_at_value:
+            raise SummaryGenerationError("archival valid_at must be earlier than invalid_at")
+        valid_at = format_beijing(valid_at_value)
+        invalid_at = format_beijing(invalid_at_value) if invalid_at_value is not None else ""
         return normalize_memorybank_fields(
-            apply_temporal_fields(
-                {
-                    "id": f"mem_{hashlib.sha256(f'{session_id}:{batch_seq}:archival:{operation_index}'.encode('utf-8')).hexdigest()[:24]}",
-                    "type": "episodic",
-                    "topic": str(item.get("topic") or "general").strip()[:64] or "general",
-                    "summary": summary[:500],
-                    "raw_excerpt": summary[:500],
-                    "importance": self._clamp_float(item.get("importance"), 0.7),
-                    "confidence": self._clamp_float(item.get("confidence"), 0.7),
-                    "created_at": now,
-                    "last_recalled_at": now,
-                    "memory_strength": 1,
-                    "retention": 1.0,
-                    "source_session_id": session_id,
-                    "source_event_ids": source_event_ids,
-                    "status": "active",
-                },
-                text=summary,
-                reference_time=now,
-            )
+            {
+                "id": f"mem_{hashlib.sha256(f'{session_id}:{batch_seq}:archival:{operation_index}'.encode('utf-8')).hexdigest()[:24]}",
+                "type": "episodic",
+                "topic": str(item.get("topic") or "general").strip()[:64] or "general",
+                "summary": summary[:500],
+                "importance": self._clamp_float(item.get("importance"), 0.7),
+                "confidence": self._clamp_float(item.get("confidence"), 0.7),
+                "created_at": now,
+                "updated_at": now,
+                "valid_at": valid_at,
+                "invalid_at": invalid_at,
+                "semantic_day": time_day_bucket(valid_at),
+                "time_source": "llm_consolidated",
+                "time_granularity": "range",
+                "last_recalled_at": now,
+                "memory_strength": 1,
+                "retention": 1.0,
+                "source_session_id": session_id,
+                "sources": sources,
+                "status": "active",
+            }
         )
 
     def _load_pending_turn_messages(self, *, session_id: str, pending_turns: list[dict]) -> list[dict]:
@@ -1109,13 +1249,22 @@ class MemoryManager:
             assistant = by_id.get(str(turn.get("assistant_message_id", "")), {})
             if not user:
                 continue
+            user_metadata = dict(user.get("metadata", {}) or {})
+            turn_metadata = dict(user_metadata.get("turn", {}) or {})
             new_turns.append(
                 {
+                    "turn_id": str(
+                        turn_metadata.get("turn_id")
+                        or turn.get("turn_id")
+                        or f"turn_{user.get('id', '')}"
+                    ),
                     "user_message_id": str(user.get("id", "")),
                     "assistant_message_id": str(assistant.get("id", "")),
                     "created_at": str(user.get("created_at", "")),
                     "user_text": str(user.get("content", "")),
                     "assistant_text": str(assistant.get("content", "")),
+                    "temporal_context": dict(turn_metadata.get("temporal_context", {}) or {}),
+                    "tool_interactions": list(turn_metadata.get("tool_interactions", []) or []),
                 }
             )
         return new_turns
@@ -1158,21 +1307,14 @@ class MemoryManager:
         text = json.dumps(packet, ensure_ascii=False)
         if len(text) <= self.consolidation_config.max_packet_chars:
             return packet
-        trimmed = dict(packet)
-        for key in (
-            "retrieved_context",
-            "recent_active_events",
-            "relevant_active_events",
-            "personality_insights",
-        ):
-            value = trimmed.get(key)
-            if isinstance(value, list) and len(json.dumps(trimmed, ensure_ascii=False)) > self.consolidation_config.max_packet_chars:
-                trimmed[key] = value[-5:]
-        if len(json.dumps(trimmed, ensure_ascii=False)) > self.consolidation_config.max_packet_chars:
-            for turn in trimmed.get("new_turns", []) or []:
-                if isinstance(turn, dict):
-                    turn["user_text"] = str(turn.get("user_text", ""))[-2000:]
-                    turn["assistant_text"] = str(turn.get("assistant_text", ""))[-2000:]
+        trimmed = deepcopy(packet)
+        for turn in trimmed.get("new_turns", []) or []:
+            if isinstance(turn, dict):
+                turn["user_text"] = str(turn.get("user_text", ""))[-2000:]
+                turn["assistant_text"] = str(turn.get("assistant_text", ""))[-2000:]
+        for item in trimmed.get("retrieved_context", []) or []:
+            if isinstance(item, dict):
+                item["summary"] = str(item.get("summary", ""))[-1000:]
         return trimmed
 
     def _read_consolidation_state(self) -> dict:
@@ -1206,42 +1348,257 @@ class MemoryManager:
                 "pending_turns": [],
                 "queued_turns": [],
                 "active_batch": None,
-                "pending_high_level": None,
                 "completed_turns": 0,
                 "consolidation_batches": 0,
                 "low_level_updates": 0,
                 "high_level_updates": 0,
                 "high_level_noops": 0,
+                "last_completed_turn_id": "",
+                "last_consolidated_turn_id": "",
             },
         )
         session_state.setdefault("batch_seq", 0)
         session_state.setdefault("pending_turns", [])
         session_state.setdefault("queued_turns", [])
         session_state.setdefault("active_batch", None)
-        session_state.setdefault("pending_high_level", None)
         session_state.setdefault("completed_turns", 0)
         session_state.setdefault("consolidation_batches", 0)
         session_state.setdefault("low_level_updates", 0)
         session_state.setdefault("high_level_updates", 0)
         session_state.setdefault("high_level_noops", 0)
+        session_state.setdefault("last_completed_turn_id", "")
+        session_state.setdefault("last_consolidated_turn_id", "")
         session_state["completed_turns"] = int(session_state.get("completed_turns", 0) or 0)
         return session_state
 
-    def _read_jsonl_records(self, path: Path) -> list[dict]:
+    def _read_jsonl_records(self, path: Path, *, strict: bool = False) -> list[dict]:
         if not path.exists():
             return []
         rows: list[dict] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             line = line.strip()
             if not line:
                 continue
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
+                if strict:
+                    raise
                 continue
             if isinstance(payload, dict):
                 rows.append(payload)
+            elif strict:
+                raise ValueError(f"JSONL row must be an object: {path}:{line_number}")
         return rows
+
+    def _load_temporal_records(self) -> list[dict]:
+        records: list[dict] = []
+
+        for payload in self._read_jsonl_records(self.semantic_event_file, strict=True):
+            interval = self._canonical_temporal_interval(
+                payload.get("start_at"),
+                payload.get("end_at"),
+            )
+            record_id = str(payload.get("id", "")).strip()
+            text = str(payload.get("description", "")).strip()
+            if interval is None or not record_id or not text:
+                continue
+            start_at, end_at = interval
+            stored_status = str(payload.get("status", "active")).strip() or "active"
+            inactive_reason = str(payload.get("inactive_reason") or "").strip()
+            status = inactive_reason if stored_status == "inactive" and inactive_reason else stored_status
+            records.append(
+                {
+                    "record_type": "semantic_event",
+                    "record_id": record_id,
+                    "text": text,
+                    "status": status,
+                    "time_values": [{
+                        "start_at": start_at,
+                        "end_at": end_at,
+                        "is_point": False,
+                        "open_end": False,
+                        "matched_time_field": "start_at/end_at",
+                        "time_meaning": "事件实际发生区间",
+                    }],
+                    "updated_at": str(payload.get("updated_at", "")),
+                    "time_fields": {
+                        "start_at": payload.get("start_at"),
+                        "end_at": payload.get("end_at"),
+                    },
+                }
+            )
+
+        for payload in self._read_jsonl_records(self.archival_file, strict=True):
+            record_id = str(payload.get("id", "")).strip()
+            text = str(payload.get("summary", "")).strip()
+            valid_at = self._canonical_temporal_point(payload.get("valid_at"))
+            if valid_at is None or not record_id or not text:
+                continue
+            invalid_raw = str(payload.get("invalid_at") or "").strip()
+            if invalid_raw:
+                interval = self._canonical_temporal_interval(valid_at, invalid_raw)
+                if interval is None:
+                    continue
+                valid_at, invalid_at = interval
+                open_end = False
+            else:
+                invalid_at = None
+                open_end = True
+            records.append(
+                {
+                    "record_type": "archival_memory",
+                    "record_id": record_id,
+                    "text": text,
+                    "status": str(payload.get("status", "active")).strip() or "active",
+                    "time_values": [{
+                        "start_at": valid_at,
+                        "end_at": invalid_at,
+                        "is_point": False,
+                        "open_end": open_end,
+                        "matched_time_field": "valid_at/invalid_at",
+                        "time_meaning": "事实成立的有效区间",
+                    }],
+                    "updated_at": str(payload.get("updated_at", "")),
+                    "time_fields": {
+                        "valid_at": payload.get("valid_at"),
+                        "invalid_at": payload.get("invalid_at") or "",
+                    },
+                }
+            )
+
+        for payload in self._read_jsonl_records(self.event_summary_store.file_path, strict=True):
+            interval = self._canonical_temporal_interval(
+                payload.get("time_window_start"),
+                payload.get("time_window_end"),
+            )
+            record_id = str(payload.get("id", "")).strip()
+            text = str(payload.get("summary", "")).strip()
+            if interval is None or not record_id or not text:
+                continue
+            start_at, end_at = interval
+            records.append(
+                {
+                    "record_type": "event_summary",
+                    "record_id": record_id,
+                    "text": text,
+                    "status": str(payload.get("status", "active")).strip() or "active",
+                    "time_values": [{
+                        "start_at": start_at,
+                        "end_at": end_at,
+                        "is_point": False,
+                        "open_end": False,
+                        "matched_time_field": "time_window_start/time_window_end",
+                        "time_meaning": "事件总结覆盖的时间范围",
+                    }],
+                    "updated_at": str(payload.get("updated_at", "")),
+                    "time_fields": {
+                        "time_window_start": payload.get("time_window_start"),
+                        "time_window_end": payload.get("time_window_end"),
+                    },
+                }
+            )
+
+        session_dir = self.memory_root / "sessions"
+        if session_dir.exists():
+            for path in sorted(session_dir.glob("*.jsonl")):
+                for payload in self._read_jsonl_records(path, strict=True):
+                    if str(payload.get("role", "")).strip() != "user":
+                        continue
+                    content = str(payload.get("content", "")).strip()
+                    message_id = str(payload.get("id", "")).strip()
+                    if not content or not message_id:
+                        continue
+                    metadata = payload.get("metadata")
+                    turn = metadata.get("turn") if isinstance(metadata, dict) else None
+                    if not isinstance(turn, dict):
+                        turn = {}
+                    turn_id = str(turn.get("turn_id") or f"turn_{message_id}").strip()
+                    temporal_context = turn.get("temporal_context")
+                    if not isinstance(temporal_context, dict):
+                        temporal_context = {}
+
+                    time_values: list[dict[str, Any]] = []
+                    canonical_queries: list[dict[str, str]] = []
+                    stored_queries = temporal_context.get("time_queries")
+                    if isinstance(stored_queries, list):
+                        for stored_query in stored_queries:
+                            try:
+                                query = parse_time_queries([stored_query])[0]
+                            except TemporalQueryValidationError:
+                                continue
+                            canonical_query = query.as_dict()
+                            canonical_queries.append(canonical_query)
+                            time_values.append(
+                                {
+                                    "start_at": canonical_query["start_at"],
+                                    "end_at": canonical_query["end_at"],
+                                    "is_point": False,
+                                    "open_end": False,
+                                    "matched_time_field": "temporal_context.time_queries",
+                                    "time_meaning": "消息内容中提及的时间区间",
+                                }
+                            )
+
+                    time_fields: dict[str, Any] = {}
+                    if canonical_queries:
+                        time_fields["temporal_context.time_queries"] = stored_queries
+                    created_at = self._canonical_temporal_point(payload.get("created_at"))
+                    if created_at is not None:
+                        time_fields["created_at"] = payload.get("created_at")
+                        time_values.append(
+                            {
+                                "start_at": created_at,
+                                "end_at": None,
+                                "is_point": True,
+                                "open_end": False,
+                                "matched_time_field": "created_at",
+                                "time_meaning": "这条消息是在该时间创建的，不代表消息内容中的事件发生于此时",
+                            }
+                        )
+                    if not time_values:
+                        continue
+                    records.append(
+                        {
+                            "record_type": "conversation_turn",
+                            "record_id": turn_id,
+                            "text": content,
+                            "status": "active",
+                            "time_values": time_values,
+                            "updated_at": created_at or "",
+                            "time_fields": time_fields,
+                        }
+                    )
+
+        return records
+
+    def _canonical_temporal_interval(
+        self,
+        start_at: object,
+        end_at: object,
+    ) -> tuple[str, str] | None:
+        try:
+            interval = parse_time_queries([{
+                "original_expression": "",
+                "start_at": start_at,
+                "end_at": end_at,
+                "relation": "overlap",
+                "granularity": "range",
+            }])[0].as_dict()
+        except TemporalQueryValidationError:
+            return None
+        return interval["start_at"], interval["end_at"]
+
+    def _canonical_temporal_point(self, value: object) -> str | None:
+        raw = str(value or "").strip()
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        canonical = parse_datetime(raw)
+        return canonical.isoformat() if canonical is not None else None
 
     def _clamp_float(self, value: object, fallback: float) -> float:
         try:
@@ -1320,8 +1677,6 @@ class MemoryManager:
         semantic_hits: list[RetrievalHit],
         records: list[dict],
         current_turn_ids: set[str],
-        time_hints: dict[str, str | bool],
-        session_id: str,
     ) -> list[MemoryHit]:
         """Map BGE-M3 chunk hits to memory records, then filter prompt noise."""
         candidates: dict[str, MemoryHit] = {}
@@ -1344,13 +1699,6 @@ class MemoryManager:
                 "retention": round(retention, 4),
                 "semantic_retained_score": round(score, 4),
             }
-            score, temporal_components = self._apply_time_score_components(
-                score,
-                record or self._record_from_semantic_hit(key, hit),
-                time_hints,
-                session_id,
-            )
-            components.update(temporal_components)
             self._store_memory_candidate(
                 candidates,
                 MemoryHit(
@@ -1399,39 +1747,6 @@ class MemoryManager:
 
         merged.sort(key=lambda item: item.score, reverse=True)
         return self._filter_memory_hits(merged)
-
-    def _dedupe_semantic_event_overlaps(self, hits: list[MemoryHit], query_plan: _QueryPlan) -> list[MemoryHit]:
-        if query_plan.route != "date_window":
-            return hits
-
-        fact_message_ids: set[str] = set()
-        for hit in hits:
-            if hit.memory_type == "semantic_event":
-                fact_message_ids.update(hit.source_message_ids)
-        if not fact_message_ids:
-            return hits
-
-        deduped: list[MemoryHit] = []
-        for hit in hits:
-            if hit.memory_type in {"event_summary", "conversation_turn"} and fact_message_ids.intersection(hit.source_message_ids):
-                continue
-            deduped.append(hit)
-        return deduped
-
-    def _record_from_semantic_hit(self, key: str, hit: RetrievalHit) -> dict:
-        return {
-            "id": key,
-            "type": hit.source_type or "episodic",
-            "summary": hit.text,
-            "raw_excerpt": hit.text,
-            "source_session_id": hit.source_session_id,
-            "source_message_ids": [hit.source_message_id] if hit.source_message_id else [],
-            "created_at": hit.created_at,
-            "day": self._day_bucket(hit.created_at) if hit.created_at else "",
-            "valid_at": hit.created_at,
-            "invalid_at": "",
-            "time_source": "semantic_hit_created_at",
-        }
 
     def _store_memory_candidate(self, candidates: dict[str, MemoryHit], hit: MemoryHit) -> None:
         existing = candidates.get(hit.id)
@@ -1556,107 +1871,10 @@ class MemoryManager:
                     records.append(normalized)
         return records
 
-    def _load_session_message_records(self, session_id: str, limit: int = 8) -> list[dict]:
-        """Expose recent raw session messages only for explicit recent-turn queries."""
-        session_file = self.memory_root / "sessions" / f"{session_id}.jsonl"
-        rows = self._read_session_rows(session_file)[-limit:]
-        records: list[dict] = []
-        for row in rows:
-            message_id = str(row.get("id", ""))
-            content = str(row.get("content", "")).strip()
-            if not message_id or not content:
-                continue
-            role = str(row.get("role", "")).strip() or "message"
-            created_at = str(row.get("created_at", ""))
-            records.append(
-                apply_temporal_fields(
-                    {
-                        "id": f"chat_{message_id}",
-                        "type": "conversation_turn",
-                        "summary": f"{role}: {content}",
-                        "raw_excerpt": content,
-                        "source_session_id": session_id,
-                        "source_message_ids": [message_id],
-                        "created_at": created_at,
-                        "day": self._day_bucket(created_at) if created_at else "",
-                        "last_recalled_at": created_at,
-                        "memory_strength": 1,
-                        "retention": 1.0,
-                        "importance": 0.4,
-                        "confidence": 1.0,
-                        "status": "active",
-                    },
-                    text=content,
-                    reference_time=created_at,
-                )
-            )
-        return records
-
     def _build_query_plan(self, query: str, session_id: str, records: list[dict]) -> _QueryPlan:
-        normalized = query.strip()
-        day, source = self._extract_query_day_with_source(normalized, session_id)
-        if day:
-            return _QueryPlan(
-                route="date_window",
-                time_hints={"day": day},
-                reason=source,
-                day=day,
-            )
-
-        if self._mentions_recent_current(normalized):
-            return _QueryPlan(
-                route="recent_turn",
-                time_hints={"recent_current_session": True},
-                reason="recent_current_session_reference",
-            )
-
-        if self._mentions_last_session(normalized):
-            preferred_session_id = self._latest_non_current_session_id(records, session_id)
-            hints: dict[str, str | bool] = {}
-            if preferred_session_id:
-                hints["preferred_session_id"] = preferred_session_id
-            return _QueryPlan(
-                route="last_session",
-                time_hints=hints,
-                reason="last_session_reference",
-                preferred_session_id=preferred_session_id,
-            )
-
-        if self._mentions_user_portrait(normalized):
-            return _QueryPlan(route="portrait", time_hints={}, reason="long_term_user_profile")
-
-        return _QueryPlan(route="hybrid", time_hints={}, reason="default_hybrid")
-
-    def _records_for_query_plan(self, records: list[dict], query_plan: _QueryPlan, session_id: str) -> list[dict]:
-        if query_plan.route == "date_window":
-            candidates = [record for record in records if self._record_matches_day(record, query_plan.day)]
-            if query_plan.reason in {"semantic_explicit_date", "contextual_date"}:
-                return candidates
-            if any(str(record.get("source_session_id", "")) != session_id for record in candidates):
-                return candidates
-            return records
-
-        if query_plan.route == "recent_turn":
-            return [record for record in records if str(record.get("source_session_id", "")) == session_id]
-
-        if query_plan.route == "last_session":
-            if not query_plan.preferred_session_id:
-                return []
-            return [record for record in records if str(record.get("source_session_id", "")) == query_plan.preferred_session_id]
-
-        if query_plan.route == "portrait":
-            return []
-
-        return records
-
-    def _record_matches_day(self, item: dict, day: str) -> bool:
-        if not day:
-            return False
-        record_day = self._record_day(item)
-        if record_day:
-            return record_day == day
-        created_at = str(item.get("created_at", "") or "")
-        return bool(created_at and self._day_bucket(created_at) == day)
+        if self._mentions_user_portrait(query.strip()):
+            return _QueryPlan(route="portrait", reason="long_term_user_profile")
+        return _QueryPlan(route="hybrid", reason="default_hybrid")
 
     def _mentions_user_portrait(self, query: str) -> bool:
         lower = query.lower()
@@ -1675,137 +1893,6 @@ class MemoryManager:
                 "what do you know about me",
             )
         )
-
-    def _extract_query_day_with_source(self, query: str, session_id: str) -> tuple[str, str]:
-        normalized = query.strip()
-        reference_time = self._date_context_by_session.get(session_id) or now_beijing()
-        extracted = extract_semantic_time(normalized, reference_time=reference_time)
-        if extracted is not None:
-            day = extracted[0].date().isoformat()
-            source = extracted[1]
-        elif "那天" in normalized:
-            day = self._date_context_by_session.get(session_id, "")
-            source = "contextual_date" if day else ""
-        else:
-            day = ""
-            source = ""
-        if day:
-            self._date_context_by_session[session_id] = day
-        return day, source
-
-    def _mentions_recent_current(self, query: str) -> bool:
-        lower = query.lower()
-        return any(token in lower for token in ("刚才", "上一轮", "前一轮", "刚刚", "just now", "previous turn"))
-
-    def _mentions_last_session(self, query: str) -> bool:
-        lower = query.lower()
-        return any(token in lower for token in ("上次", "上一次", "上回", "last time", "previous chat", "last chat"))
-
-    def _latest_non_current_session_id(self, records: list[dict], session_id: str) -> str:
-        latest_session_id = ""
-        latest_created_at = ""
-        for record in records:
-            candidate_session_id = str(record.get("source_session_id", ""))
-            if not candidate_session_id or candidate_session_id == session_id:
-                continue
-            created_at = str(record.get("created_at", ""))
-            if created_at >= latest_created_at:
-                latest_created_at = created_at
-                latest_session_id = candidate_session_id
-        return latest_session_id
-
-    def _apply_time_score_adjustments(
-        self,
-        score: float,
-        item: dict,
-        time_hints: dict[str, str | bool],
-        session_id: str,
-    ) -> float:
-        adjusted, _ = self._apply_time_score_components(score, item, time_hints, session_id)
-        return adjusted
-
-    def _apply_time_score_components(
-        self,
-        score: float,
-        item: dict,
-        time_hints: dict[str, str | bool],
-        session_id: str,
-    ) -> tuple[float, dict[str, float | str | bool]]:
-        adjusted = max(0.0, score)
-        before = adjusted
-        rule = "none"
-        day = str(time_hints.get("day", "") or "")
-        if day:
-            record_day = self._record_day(item)
-            if record_day == day:
-                adjusted = max(adjusted, 0.45)
-                rule = "date_match"
-                if item.get("type") == "semantic_event":
-                    adjusted += 0.25
-                    rule = "date_match_semantic_event"
-                if item.get("type") == "event_summary":
-                    adjusted += 0.2
-                    rule = "date_match_event_summary"
-                if str(item.get("id", "")).startswith(f"evt_daily_{day.replace('-', '')}"):
-                    adjusted += 0.15
-                    rule = "date_match_daily_summary"
-            elif record_day:
-                adjusted *= 0.35
-                rule = "date_mismatch_downweight"
-
-        if bool(time_hints.get("recent_current_session")):
-            if str(item.get("source_session_id", "")) == session_id:
-                adjusted = max(adjusted, 0.35 + (0.25 * self._recency_score(str(item.get("created_at", "")))))
-                rule = "recent_current_session"
-            elif item.get("source_session_id"):
-                adjusted *= 0.6
-                rule = "recent_other_session_downweight"
-
-        preferred_session_id = str(time_hints.get("preferred_session_id", "") or "")
-        if preferred_session_id:
-            if str(item.get("source_session_id", "")) == preferred_session_id:
-                adjusted = max(adjusted, 0.55)
-                rule = "last_session_match"
-                if item.get("type") == "event_summary":
-                    adjusted += 0.15
-                    rule = "last_session_event_summary"
-            elif item.get("source_session_id"):
-                adjusted *= 0.5
-                rule = "last_session_mismatch_downweight"
-
-        components: dict[str, float | str | bool] = {
-            "score_before_temporal": round(before, 4),
-            "temporal_adjustment": round(adjusted - before, 4),
-            "score_after_temporal": round(adjusted, 4),
-            "temporal_rule": rule,
-        }
-        if day:
-            components["query_day"] = day
-            components["record_day"] = self._record_day(item)
-        if preferred_session_id:
-            components["preferred_session_id"] = preferred_session_id
-        if bool(time_hints.get("recent_current_session")):
-            components["recent_current_session"] = True
-        return adjusted, components
-
-    def _record_day(self, item: dict) -> str:
-        if item.get("type") == "semantic_event":
-            start_at = str(item.get("start_at", "") or "").strip()
-            if start_at:
-                return self._day_bucket(start_at)
-        time_source = str(item.get("time_source", "") or "")
-        if time_source.startswith("semantic_"):
-            semantic_day = str(item.get("semantic_day", "") or "").strip()
-            if semantic_day:
-                return semantic_day
-            valid_at = str(item.get("valid_at", "") or "").strip()
-            if valid_at:
-                return self._day_bucket(valid_at)
-        day = str(item.get("day", "") or "").strip()
-        if item.get("type") == "event_summary" and day:
-            return day
-        created_at = str(item.get("created_at", "") or "")
-        return self._day_bucket(created_at) if item.get("type") == "event_summary" and created_at else ""
 
     def _apply_decay_policy(self, session_id: str) -> None:
         if not self.decay_enabled:
@@ -1969,25 +2056,6 @@ class MemoryManager:
         if not raw:
             return default
         return raw in {"1", "true", "yes", "on", "y"}
-
-    def _recency_score(self, created_at: str) -> float:
-        """Map timestamp recency to [0, 1] with linear decay over 30 days."""
-        if not created_at:
-            return 0.0
-        try:
-            ts = datetime.fromisoformat(created_at)
-        except ValueError:
-            return 0.0
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-
-        now = datetime.now(timezone.utc)
-        age_days = (now - ts.astimezone(timezone.utc)).total_seconds() / 86400
-        if age_days <= 0:
-            return 1.0
-        if age_days >= 30:
-            return 0.0
-        return 1.0 - (age_days / 30)
 
     def _debug_pipeline(self, message: str) -> None:
         if not self.debug:
