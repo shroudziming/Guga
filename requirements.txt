@@ -1,5 +1,6 @@
 # Guga requirements
 
+torch>=2.6
 transformers>=4.49.0,<5.0.0
 accelerate>=0.30.0
 safetensors>=0.4.3

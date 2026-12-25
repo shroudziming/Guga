@@ -41,5 +41,24 @@ dist/
 CLAUDE.md
 .worktrees/
 
-# Local documentation
-/docs/
+# Private drafts and local environments
+/docs/*
+!/docs/architecture/
+!/docs/adr/
+!/docs/development/
+!/docs/releases/
+!/docs/Note/
+/docs/Note/*
+!/docs/Note/Guga核心流程图.md
+.local/
+.superpowers/
+.venv.*/
+.env.*
+!.env.example
+*.safetensors
+*.ckpt
+*.pth
+*.onnx
+*.pem
+*.pfx
+*.key
