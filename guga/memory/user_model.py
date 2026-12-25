@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from guga.memory_sources import normalize_memory_sources
+from guga.memory_sources import normalize_memory_sources, stored_sources
 from guga.memory.time_utils import now_beijing_iso
 
 
@@ -27,10 +27,11 @@ class GugaUserModelStore:
         for item in payload["insights"]:
             if not isinstance(item, dict):
                 continue
-            if "source_event_ids" in item:
+            if "source_event_ids" in item and payload["schema_version"] != 1:
                 raise ValueError("source_event_ids is no longer supported")
             normalized = dict(item)
-            normalized["sources"] = normalize_memory_sources(item.get("sources"))
+            normalized["sources"] = stored_sources(item)
+            normalized.pop("source_event_ids", None)
             insights.append(normalized)
         payload["insights"] = insights
         return payload
