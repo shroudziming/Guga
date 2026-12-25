@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 
 from guga.models.openai_compatible_chat_model import ApiConfig, OpenAICompatibleChatModel
+from guga.models.qwen_chat_model import QwenChatModel
 from guga.models.qwen_vl_chat_model import QwenVLChatModel
 
 
@@ -31,5 +32,10 @@ def create_chat_model(model_id: str, cache_dir: str | None = None):
             ),
         )
 
-    return QwenVLChatModel(model_id=model_id, cache_dir=cache_dir)
+    if _is_vision_language_model(model_id):
+        return QwenVLChatModel(model_id=model_id, cache_dir=cache_dir)
+    return QwenChatModel(model_id=model_id, cache_dir=cache_dir)
 
+
+def _is_vision_language_model(model_id: str) -> bool:
+    return "-vl-" in str(model_id).lower()
