@@ -130,7 +130,10 @@ class ToolCallingTest(unittest.TestCase):
                 tool_registry=registry,
             )
 
-            chunks = list(session.reply_stream("用工具重试"))
+            try:
+                chunks = list(session.reply_stream("用工具重试"))
+            finally:
+                manager.wait_for_background_tasks(timeout=10)
 
             self.assertEqual(chunks, ["重试工具完成。"])
             rows = [
