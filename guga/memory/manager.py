@@ -29,11 +29,12 @@ from guga.config import (
 )
 from guga.memory.agent_identity import AgentIdentity, agent_memory_root
 from guga.memory.consolidation import MemoryConsolidationConfig
+from guga.memory.evidence import current_preference, distinct_events, rank_evidence
 from guga.memory.event_summary_store import EventSummaryStore
 from guga.memory.forgetting import normalize_memorybank_fields, refresh_jsonl_retention, reinforce_jsonl_records, retention_score
 from guga.memory.semantic_events import SemanticEventStore
 from guga.memory_source_validity import active_event_ids, uses_only_active_event_sources
-from guga.memory_sources import normalize_memory_sources
+from guga.memory_sources import normalize_memory_sources, stored_sources
 from guga.memory.summarizer import MemoryBankSummarizer, SummaryGenerationError
 from guga.memory.temporal_retrieval import (
     TemporalQueryValidationError,
@@ -411,6 +412,7 @@ class MemoryManager:
             semantic_memory_hits,
             records,
             current_turn_ids=current_turn_ids,
+            query=user_text,
         )
         self._reinforce_recalled_memories(merged_memory_hits, session_id=session_id, query=user_text, current_turn_ids=current_turn_ids)
         document_hits = self._to_document_hits(semantic_document_hits)
@@ -1677,6 +1679,7 @@ class MemoryManager:
         semantic_hits: list[RetrievalHit],
         records: list[dict],
         current_turn_ids: set[str],
+        query: str = "",
     ) -> list[MemoryHit]:
         """Map BGE-M3 chunk hits to memory records, then filter prompt noise."""
         candidates: dict[str, MemoryHit] = {}
@@ -1691,8 +1694,8 @@ class MemoryManager:
                 continue
             normalized = normalize_memorybank_fields(record) if record else {}
             source_message_ids = [hit.source_message_id] if hit.source_message_id else list(record.get("source_message_ids", []))
-            retention = float(normalized.get("retention", record.get("retention", 1.0) if record else 1.0) or 1.0)
-            score = hit.score * retention
+            retention = float(normalized.get("retention", 1.0)) if self.decay_enabled else 1.0
+            score = hit.score * retention ** 0.5
             components: dict[str, float | str | bool] = {
                 "route": "semantic",
                 "semantic_raw_score": round(hit.score, 4),
@@ -1745,8 +1748,10 @@ class MemoryManager:
                 self._weaken_current_turn_hit(hit)
             merged.append(hit)
 
-        merged.sort(key=lambda item: item.score, reverse=True)
-        return self._filter_memory_hits(merged)
+        preference = current_preference(query, records, current_turn_ids)
+        ranked = rank_evidence(merged, query, preference)
+        selected = self._filter_memory_hits(ranked)
+        return distinct_events(selected, query, record_by_id, self.semantic_event_store.load_all())
 
     def _store_memory_candidate(self, candidates: dict[str, MemoryHit], hit: MemoryHit) -> None:
         existing = candidates.get(hit.id)
@@ -2034,7 +2039,8 @@ class MemoryManager:
             "time_source": str(payload.get("time_source", "")),
             "last_recalled_at": str(normalized.get("last_recalled_at", "")),
             "memory_strength": int(normalized.get("memory_strength", 1) or 1),
-            "retention": retention_score(normalized),
+            "sources": stored_sources(payload),
+            "retention": retention_score(normalized) if self.decay_enabled else 1.0,
             "importance": float(payload.get("importance", 0.0) or 0.0),
             "confidence": float(payload.get("confidence", 0.0) or 0.0),
             "guga_reflection": dict(payload.get("guga_reflection", {}) or {}),

@@ -45,7 +45,8 @@ def normalize_memorybank_fields(record: dict, now: datetime | None = None) -> di
     normalized["last_recalled_at"] = str(
         normalized.get("last_recalled_at") or normalized.get("created_at") or now_iso()
     )
-    normalized["retention"] = float(normalized.get("retention") or retention_score(normalized, now=now))
+    value = normalized.get("retention")
+    normalized["retention"] = float(value) if value not in (None, "") else retention_score(normalized, now=now)
     normalized["status"] = str(normalized.get("status", "active"))
     return normalized
 
